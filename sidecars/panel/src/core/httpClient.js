@@ -136,7 +136,7 @@ function callViaCdpBridge(bridge, path, { method, body, signal, cdpTimeoutMs }) 
   });
 }
 
-export async function callSidecarApi(path, { method = 'GET', body, abortKey = '', cdpTimeoutMs = 3500 } = {}) {
+export async function callSidecarApi(path, { method = 'GET', body, abortKey = '', cdpTimeoutMs = 10000 } = {}) {
   const upperMethod = method.toUpperCase();
   const activeEndpointId =
     String(getWindowBridgeConfig()?.[WINDOW_BRIDGE_ENDPOINT_KEY] || LOCAL_ENDPOINT_ID).trim() ||
@@ -238,6 +238,9 @@ export async function callSidecarApi(path, { method = 'GET', body, abortKey = ''
       // 但若端点已切换（例如本地 <-> SSH），绝不将旧端点请求重放至新端点
       const latestBridge = getWindowBridgeConfig() || initialBridge;
       ensureEndpointUnchanged(latestBridge);
+      if (typeof window !== 'undefined' && window.location?.protocol === 'https:') {
+        throw cdpErr;
+      }
       latestBridge.transportMode = 'http';
       return execHttpOnce(latestBridge);
     }

@@ -1550,6 +1550,279 @@ export function buildWindowRemoteRpcExpression(method, body = {}, timeoutMs = 50
     ).trim();
     const deadlineMs = Date.now() + timeoutMs;
 
+    const finalizeRemoteRpcData = (transport, status, rawData) => {
+      let data = rawData;
+      const isTrajMethod =
+        methodName === 'GetCascadeTrajectory' ||
+        methodName === 'GetCascadeTrajectorySteps' ||
+        methodName === 'GetCascadeTrajectoryGeneratorMetadata';
+      if (isTrajMethod && data && typeof data === 'object') {
+        try {
+          const KEEP_TOOL_RE = /^(?:default_api:)?(?:swarm|swarm_wait|invoke_subagent|update_steps|update_focus|task_boundary)$/i;
+          const slimToolCall = (tc) => {
+            if (!tc || typeof tc !== 'object') return undefined;
+            const name = String(tc.name || tc.toolName || tc.function?.name || '').trim();
+            const out = {};
+            if (tc.id !== undefined) out.id = tc.id;
+            if (tc.toolCallId !== undefined) out.toolCallId = tc.toolCallId;
+            if (tc.name !== undefined) out.name = tc.name;
+            if (tc.toolName !== undefined) out.toolName = tc.toolName;
+            if (tc.status !== undefined) out.status = tc.status;
+            if (tc.function && typeof tc.function === 'object') {
+              out.function = { name: tc.function.name };
+              if (KEEP_TOOL_RE.test(name) && tc.function.arguments !== undefined) {
+                out.function.arguments = tc.function.arguments;
+              }
+            }
+            if (KEEP_TOOL_RE.test(name)) {
+              if (tc.argumentsJson !== undefined) out.argumentsJson = tc.argumentsJson;
+              if (tc.args !== undefined) out.args = tc.args;
+              if (tc.arguments !== undefined) out.arguments = tc.arguments;
+            }
+            return out;
+          };
+          const slimRetryInfo = (ri) => {
+            if (!ri || typeof ri !== 'object') return ri;
+            const out = {};
+            for (const k of ['delay', 'retryDelay', 'backoffDelay', 'reason', 'status', 'code', 'httpStatus', 'usage']) {
+              if (ri[k] !== undefined) out[k] = ri[k];
+            }
+            for (const ek of ['error', 'errorMessage', 'message']) {
+              const v = ri[ek];
+              if (typeof v === 'string') out[ek] = v.length > 300 ? v.slice(0, 300) : v;
+              else if (v && typeof v === 'object') {
+                const msg = String(v.message || v.error || v.reason || '');
+                out[ek] = msg ? { ...(v.code !== undefined ? { code: v.code } : {}), message: msg.slice(0, 300) } : v;
+              }
+            }
+            return out;
+          };
+          const slimGenMetaList = (gmList, keepPromptStepSet) => {
+            if (!Array.isArray(gmList)) return [];
+            const tailStart = Math.max(0, gmList.length - 5);
+            return gmList.map((g, idx) => {
+              if (!g || typeof g !== 'object') return g;
+              const out = {};
+              if (Array.isArray(g.stepIndices)) out.stepIndices = g.stepIndices;
+              if (g.plannerConfig && typeof g.plannerConfig === 'object') {
+                const pc = g.plannerConfig;
+                out.plannerConfig = {};
+                if (pc.modelName !== undefined) out.plannerConfig.modelName = pc.modelName;
+                if (pc.planModel !== undefined) out.plannerConfig.planModel = pc.planModel;
+                if (pc.planExecuteConfig !== undefined) out.plannerConfig.planExecuteConfig = pc.planExecuteConfig;
+              }
+              if (g.chatModel && typeof g.chatModel === 'object') {
+                const cm = g.chatModel;
+                const scm = {};
+                for (const k of ['model', 'responseModel', 'modelDisplayName', 'timeToFirstToken', 'streamingDuration', 'usage']) {
+                  if (cm[k] !== undefined) scm[k] = cm[k];
+                }
+                if (Array.isArray(cm.retryInfos) && cm.retryInfos.length) {
+                  scm.retryInfos = cm.retryInfos.map(slimRetryInfo);
+                }
+                const cwm = cm.chatStartMetadata?.contextWindowMetadata;
+                if (cwm && typeof cwm === 'object') {
+                  scm.chatStartMetadata = { contextWindowMetadata: cwm };
+                }
+                const nearCheckpoint =
+                  keepPromptStepSet &&
+                  Array.isArray(g.stepIndices) &&
+                  g.stepIndices.some((si) => keepPromptStepSet.has(Number(si)));
+                if (idx >= tailStart || nearCheckpoint) {
+                  if (Array.isArray(cm.promptSections) && cm.promptSections.length) {
+                    scm.promptSections = cm.promptSections.map((ps) => {
+                      if (!ps || typeof ps !== 'object') return ps;
+                      const sps = { ...ps };
+                      if (typeof sps.content === 'string' && sps.content.length > 120) {
+                        sps.byteLength = sps.byteLength || sps.content.length;
+                        sps.content = sps.content.slice(0, 120);
+                      }
+                      return sps;
+                    });
+                  }
+                  if (Array.isArray(cm.messagePrompts) && cm.messagePrompts.length) {
+                    scm.messagePrompts = cm.messagePrompts.map((mp) => {
+                      if (!mp || typeof mp !== 'object') return mp;
+                      const smp = {};
+                      for (const k of ['source', 'role', 'tokenCount', 'tokens', 'estimatedTokens', 'byteLength', 'type']) {
+                        if (mp[k] !== undefined) smp[k] = mp[k];
+                      }
+                      if (typeof mp.prompt === 'string') {
+                        smp.byteLength = smp.byteLength || mp.prompt.length;
+                        smp.prompt = mp.prompt.slice(0, 120);
+                      }
+                      if (typeof mp.content === 'string') {
+                        smp.byteLength = smp.byteLength || mp.content.length;
+                        smp.content = mp.content.slice(0, 120);
+                      }
+                      return smp;
+                    });
+                  }
+                }
+                out.chatModel = scm;
+              }
+              return out;
+            });
+          };
+          const slimStepsList = (rawSteps) => {
+            if (!Array.isArray(rawSteps)) return [];
+            const tailFloor = Math.max(0, rawSteps.length - 20);
+            return rawSteps.map((s, i) => {
+              if (!s || typeof s !== 'object') return s;
+              const stStatus = String(s.status || '');
+              const hasIncompleteTask = Boolean(
+                s.taskDetails &&
+                typeof s.taskDetails === 'object' &&
+                !/DONE|COMPLETED|CLEARED|ERROR|CANCELED|CANCELLED|INTERRUPTED|FAILED/i.test(stStatus)
+              );
+              const isTail = i >= tailFloor || hasIncompleteTask;
+              const m = s.metadata && typeof s.metadata === 'object' ? s.metadata : null;
+              const tUpper = String(s.type || '').trim().toUpperCase();
+              const hasUsage = Boolean(m?.modelUsage || m?.retryInfos?.[0]?.usage || s.generateImage);
+              const isBoundary =
+                tUpper.includes('USER_INPUT') ||
+                tUpper.includes('SYSTEM_MESSAGE') ||
+                tUpper.includes('ERROR_MESSAGE') ||
+                tUpper.includes('CHECKPOINT') ||
+                tUpper.includes('UPDATE_STEPS') ||
+                Boolean(s.userInput || s.systemMessage || s.errorMessage || s.error || s.checkpoint || s.invokeSubagent || s.updateSteps);
+              const tcName = String(m?.toolCall?.name || m?.toolCall?.toolName || m?.toolCall?.function?.name || '').trim();
+              const hasKeepTool = Boolean(tcName && KEEP_TOOL_RE.test(tcName));
+              if (!isTail && !hasUsage && !isBoundary && !hasKeepTool) {
+                return {};
+              }
+              const out = {};
+              if (s.type !== undefined) out.type = s.type;
+              if (s.status !== undefined) out.status = s.status;
+              if (s.created_at !== undefined) out.created_at = s.created_at;
+              if (s.error !== undefined) out.error = s.error;
+              if (s.errorMessage !== undefined) out.errorMessage = s.errorMessage;
+              if (s.generateImage !== undefined) out.generateImage = s.generateImage;
+              if (s.invokeSubagent !== undefined) out.invokeSubagent = s.invokeSubagent;
+              if (s.updateSteps !== undefined) out.updateSteps = s.updateSteps;
+              if (s.checkpoint !== undefined) out.checkpoint = {};
+              if (isTail) {
+                if (s.taskDetails !== undefined) out.taskDetails = s.taskDetails;
+                if (s.viewFile && typeof s.viewFile === 'object') {
+                  out.viewFile = { absolutePathUri: s.viewFile.absolutePathUri, path: s.viewFile.path };
+                }
+                if (s.codeAction && typeof s.codeAction === 'object') {
+                  out.codeAction = s.codeAction.actionSpec ? { actionSpec: { command: s.codeAction.actionSpec.command } } : {};
+                }
+                if (s.runCommand && typeof s.runCommand === 'object') {
+                  out.runCommand = { commandLine: s.runCommand.commandLine, cwd: s.runCommand.cwd, blocking: s.runCommand.blocking };
+                }
+              }
+              if (s.userInput && typeof s.userInput === 'object') {
+                const ui = s.userInput;
+                const sui = {};
+                if (typeof ui.userResponse === 'string') sui.userResponse = ui.userResponse.slice(0, 400);
+                else if (Array.isArray(ui.items)) {
+                  sui.items = ui.items.slice(0, 4).map((it) => ({
+                    text: typeof it?.text === 'string' ? it.text.slice(0, 400) : '',
+                  }));
+                }
+                if (Array.isArray(ui.media) && ui.media.length) sui.media = [{}];
+                out.userInput = sui;
+              }
+              if (s.systemMessage && typeof s.systemMessage === 'object') {
+                out.systemMessage = { message: String(s.systemMessage.message || '').slice(0, 600) };
+              }
+              if (typeof s.content === 'string' && (isTail || isBoundary)) {
+                out.content = s.content.slice(0, 600);
+              }
+              if (s.plannerResponse && typeof s.plannerResponse === 'object') {
+                const pr = s.plannerResponse;
+                out.plannerResponse = {
+                  ...(pr.thinkingTokens !== undefined ? { thinkingTokens: pr.thinkingTokens } : {}),
+                  ...(pr.responseTokens !== undefined ? { responseTokens: pr.responseTokens } : {}),
+                  ...(pr.thinkingDuration !== undefined ? { thinkingDuration: pr.thinkingDuration } : {}),
+                  ...(String(pr.modifiedResponse || pr.response || '').trim() ? { response: '1' } : {}),
+                  ...(Array.isArray(pr.toolCalls) ? { toolCalls: pr.toolCalls.map(slimToolCall) } : {}),
+                };
+              }
+              if (m) {
+                const sm = {};
+                for (const k of ['createdAt', 'startedAt', 'completedAt', 'finishedGeneratingAt', 'viewableAt', 'generatorModel', 'responseModel', 'source', 'modelUsage', 'sourceTrajectoryStepInfo']) {
+                  if (m[k] !== undefined) sm[k] = m[k];
+                }
+                if (Array.isArray(m.retryInfos) && m.retryInfos.length) {
+                  sm.retryInfos = m.retryInfos.map(slimRetryInfo);
+                }
+                if (Array.isArray(m.generatorMetadata) && m.generatorMetadata.length) {
+                  sm.generatorMetadata = slimGenMetaList(m.generatorMetadata, null);
+                }
+                if (m.toolCall && typeof m.toolCall === 'object' && (isTail || hasKeepTool)) {
+                  const stc = slimToolCall(m.toolCall);
+                  if (stc) sm.toolCall = stc;
+                }
+                out.metadata = sm;
+              }
+              return out;
+            });
+          };
+
+          if (methodName === 'GetCascadeTrajectory' && data.trajectory && typeof data.trajectory === 'object') {
+            const traj = data.trajectory;
+            const rawSteps = Array.isArray(traj.steps) ? traj.steps : [];
+            const cpSteps = new Set();
+            for (let i = 0; i < rawSteps.length; i++) {
+              const st = rawSteps[i];
+              if (st && (String(st.type || '').toUpperCase().includes('CHECKPOINT') || st.checkpoint)) {
+                const si = Number(st.metadata?.sourceTrajectoryStepInfo?.stepIndex ?? i);
+                if (Number.isFinite(si)) {
+                  cpSteps.add(si);
+                  cpSteps.add(si - 1);
+                  cpSteps.add(si - 2);
+                }
+              }
+            }
+            data = {
+              ...data,
+              trajectory: {
+                trajectoryId: traj.trajectoryId,
+                cascadeId: traj.cascadeId,
+                trajectoryType: traj.trajectoryType,
+                source: traj.source,
+                metadata: traj.metadata,
+                trajectoryMetadata: traj.trajectoryMetadata,
+                steps: slimStepsList(rawSteps),
+                generatorMetadata: slimGenMetaList(traj.generatorMetadata, cpSteps),
+              },
+            };
+          } else if (methodName === 'GetCascadeTrajectorySteps' && Array.isArray(data.steps)) {
+            data = { ...data, steps: slimStepsList(data.steps) };
+          } else if (methodName === 'GetCascadeTrajectoryGeneratorMetadata' && Array.isArray(data.generatorMetadata)) {
+            data = { ...data, generatorMetadata: slimGenMetaList(data.generatorMetadata, null) };
+          }
+        } catch {
+          // 投影异常时回退原始对象
+        }
+      }
+      if (isTrajMethod || methodName === 'GetAllCascadeTrajectories') {
+        try {
+          const jsonStr = JSON.stringify(data);
+          if (jsonStr && jsonStr.length > 1000000) {
+            const chunkId = 'umc_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+            if (!window.__agUmCdpReadBuf || typeof window.__agUmCdpReadBuf !== 'object') {
+              window.__agUmCdpReadBuf = Object.create(null);
+            }
+            window.__agUmCdpReadBuf[chunkId] = jsonStr;
+            const chunkCleanTimer = setTimeout(() => {
+              try {
+                if (window.__agUmCdpReadBuf) delete window.__agUmCdpReadBuf[chunkId];
+              } catch {}
+            }, 30000);
+            chunkCleanTimer?.unref?.();
+            return { ok: true, status, transport, __chunked: true, chunkId, totalLength: jsonStr.length };
+          }
+        } catch {
+          // 忽略序列化检测异常，走直接返回
+        }
+      }
+      return { ok: true, status, transport, data };
+    };
+
     let fetchErrMsg = '';
     let fetchStatus = 0;
     if (typeof window.fetch === 'function') {
@@ -1570,7 +1843,7 @@ export function buildWindowRemoteRpcExpression(method, body = {}, timeoutMs = 50
         fetchStatus = Number(res?.status || 0);
         if (res?.ok) {
           const data = await res.json();
-          return { ok: true, status: fetchStatus, transport: 'fetch', data };
+          return finalizeRemoteRpcData('fetch', fetchStatus, data);
         }
         fetchErrMsg = (await res?.text?.().catch(() => '')) || ('HTTP ' + fetchStatus);
       } catch (err) {
@@ -1651,7 +1924,7 @@ export function buildWindowRemoteRpcExpression(method, body = {}, timeoutMs = 50
           ws.addEventListener('error', () => finish(false, new Error('connect-websocket error')), { once: true });
           ws.addEventListener('close', () => finish(false, new Error('connect-websocket closed')), { once: true });
         });
-        return { ok: true, status: 200, transport: 'ws', data: wsResult };
+        return finalizeRemoteRpcData('ws', 200, wsResult);
       } catch (wsErr) {
         return {
           ok: false,
@@ -1726,7 +1999,7 @@ export function createWindowBridgeController(options) {
     platform = process.platform,
     homeDir = homedir(),
     pollIntervalMs = 3000,
-    fastPollIntervalMs = 1500,
+    fastPollIntervalMs = 400,
     cdpTimeoutMs = 3500,
     bootBundleVersion = '',
     onVersionDrift = null,
@@ -2098,15 +2371,13 @@ export function createWindowBridgeController(options) {
   }
 
   async function executeRpcBatch(rpcBatch, authoritativeEndpointId = LOCAL_ENDPOINT_ID) {
-    const responses = [];
-    for (const item of rpcBatch) {
+    const tasks = rpcBatch.map(async (item) => {
       const reqId = String(item?.id || '');
-      if (!reqId) continue;
+      if (!reqId) return null;
       try {
         const parsedUrl = new URL(String(item.path || '/'), 'http://127.0.0.1');
         if (!ALLOWED_BRIDGE_PATHS.has(parsedUrl.pathname)) {
-          responses.push({ id: reqId, ok: false, status: 404, error: 'Not found' });
-          continue;
+          return { id: reqId, ok: false, status: 404, error: 'Not found' };
         }
         const method = String(item.method || 'GET').toUpperCase();
         const reqData =
@@ -2124,26 +2395,26 @@ export function createWindowBridgeController(options) {
         const status = Number(out?.status || 200);
         const parsedBody = out?.body ? JSON.parse(out.body) : {};
         if (status >= 200 && status < 300) {
-          responses.push({ id: reqId, ok: true, status, data: parsedBody });
-        } else {
-          responses.push({
-            id: reqId,
-            ok: false,
-            status,
-            error: parsedBody?.error || `HTTP ${status}`,
-            data: parsedBody,
-          });
+          return { id: reqId, ok: true, status, data: parsedBody };
         }
+        return {
+          id: reqId,
+          ok: false,
+          status,
+          error: parsedBody?.error || `HTTP ${status}`,
+          data: parsedBody,
+        };
       } catch (err) {
-        responses.push({
+        return {
           id: reqId,
           ok: false,
           status: 500,
           error: err?.message || 'Internal bridge error',
-        });
+        };
       }
-    }
-    return responses;
+    });
+    const settled = await Promise.all(tasks);
+    return settled.filter(Boolean);
   }
 
   async function ensureBridgeServer() {
@@ -2666,6 +2937,175 @@ export function createWindowBridgeController(options) {
           // 忽略关闭异常
         }
       }
+    }
+  }
+
+  const CDP_CHUNK_SIZE = 512 * 1024;
+  const CDP_CHUNK_THRESHOLD = 1000 * 1000;
+
+  async function evaluateSequentialOnTarget(wsUrl, expressions, timeoutMsOverride = 15000) {
+    const WS = WebSocketImpl || globalThis.WebSocket;
+    if (typeof WS !== 'function') {
+      throw new Error('WebSocket runtime unavailable');
+    }
+    const effectiveTimeoutMs = Math.max(2000, Number(timeoutMsOverride) || 15000);
+    let ws = null;
+    let timer = null;
+    try {
+      ws = new WS(wsUrl);
+      return await new Promise((resolve, reject) => {
+        const results = new Array(expressions.length);
+        let idx = 0;
+        let settled = false;
+        const finish = (ok, val) => {
+          if (settled) return;
+          settled = true;
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (ok) resolve(val);
+          else reject(val);
+        };
+        timer = setTimeout(() => {
+          finish(false, new Error('CDP Runtime.evaluate timeout'));
+        }, effectiveTimeoutMs);
+
+        const sendNext = () => {
+          if (settled) return;
+          if (idx >= expressions.length) {
+            finish(true, results);
+            return;
+          }
+          const msgId = idx + 1;
+          try {
+            ws.send(
+              JSON.stringify({
+                id: msgId,
+                method: 'Runtime.evaluate',
+                params: {
+                  expression: expressions[idx],
+                  returnByValue: true,
+                  awaitPromise: true,
+                },
+              })
+            );
+          } catch (err) {
+            finish(false, err);
+          }
+        };
+
+        ws.addEventListener('open', sendNext, { once: true });
+        ws.addEventListener('message', (ev) => {
+          try {
+            const raw = typeof ev?.data === 'string' ? ev.data : String(ev?.data || '');
+            const msg = JSON.parse(raw);
+            if (msg && msg.id === idx + 1) {
+              results[idx] = msg;
+              idx += 1;
+              sendNext();
+            }
+          } catch {
+            // 忽略无关帧
+          }
+        });
+        ws.addEventListener(
+          'error',
+          (err) => finish(false, err instanceof Error ? err : new Error('CDP WebSocket error')),
+          { once: true }
+        );
+        ws.addEventListener(
+          'close',
+          () => {
+            if (!settled) finish(false, new Error('CDP WebSocket closed'));
+          },
+          { once: true }
+        );
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (ws) {
+        try {
+          ws.close();
+        } catch {
+          // 忽略关闭异常
+        }
+      }
+    }
+  }
+
+  async function deliverRpcResultsToTarget(wsUrl, rpcResults) {
+    const payloadJson = JSON.stringify(rpcResults);
+    if (payloadJson.length <= CDP_CHUNK_THRESHOLD) {
+      const deliverExpr = `${windowOverlayRef}?.[${overlayMethods.deliverRpc}]?.(${payloadJson})`;
+      await evaluateOnTarget(wsUrl, deliverExpr);
+      return;
+    }
+    const deliveryId = `umd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const idJson = JSON.stringify(deliveryId);
+    const exprs = [
+      `(() => { window.__agUmDeliverBuf = window.__agUmDeliverBuf || Object.create(null); window.__agUmDeliverBuf[${idJson}] = []; return true; })()`,
+    ];
+    for (let off = 0; off < payloadJson.length; off += CDP_CHUNK_SIZE) {
+      const slice = payloadJson.slice(off, off + CDP_CHUNK_SIZE);
+      exprs.push(`(() => { window.__agUmDeliverBuf?.[${idJson}]?.push(${JSON.stringify(slice)}); return true; })()`);
+    }
+    exprs.push(
+      `(() => {
+        const b = window.__agUmDeliverBuf?.[${idJson}];
+        if (window.__agUmDeliverBuf) delete window.__agUmDeliverBuf[${idJson}];
+        if (!Array.isArray(b)) return false;
+        const parsed = JSON.parse(b.join(''));
+        return ${windowOverlayRef}?.[${overlayMethods.deliverRpc}]?.(parsed);
+      })()`
+    );
+    const chunkTimeoutMs = Math.max(cdpTimeoutMs, Math.min(30000, 8000 + exprs.length * 400));
+    try {
+      await evaluateSequentialOnTarget(wsUrl, exprs, chunkTimeoutMs);
+    } catch (err) {
+      await evaluateOnTarget(
+        wsUrl,
+        `(() => { if (window.__agUmDeliverBuf) delete window.__agUmDeliverBuf[${idJson}]; })()`,
+        1500
+      ).catch(() => {});
+      throw err;
+    }
+  }
+
+  async function readChunkedCdpResult(wsUrl, chunkId, totalLength, timeoutMs = 15000) {
+    const idJson = JSON.stringify(String(chunkId || ''));
+    const safeLen = Math.max(0, Number(totalLength) || 0);
+    const exprs = [];
+    for (let off = 0; off < safeLen; off += CDP_CHUNK_SIZE) {
+      const end = Math.min(safeLen, off + CDP_CHUNK_SIZE);
+      const isLast = end >= safeLen;
+      if (isLast) {
+        exprs.push(
+          `(() => { const s = window.__agUmCdpReadBuf?.[${idJson}] || ''; if (window.__agUmCdpReadBuf) delete window.__agUmCdpReadBuf[${idJson}]; return s.slice(${off}, ${end}); })()`
+        );
+      } else {
+        exprs.push(`(window.__agUmCdpReadBuf?.[${idJson}] || '').slice(${off}, ${end})`);
+      }
+    }
+    if (exprs.length === 0) return {};
+    const chunkTimeoutMs = Math.max(timeoutMs, Math.min(30000, 6000 + exprs.length * 400));
+    try {
+      const resList = await evaluateSequentialOnTarget(wsUrl, exprs, chunkTimeoutMs);
+      const parts = [];
+      for (const r of resList) {
+        if (r?.error || r?.result?.exceptionDetails) {
+          throw new Error(r?.error?.message || r?.result?.exceptionDetails?.text || 'CDP chunk read exception');
+        }
+        parts.push(String(r?.result?.result?.value || ''));
+      }
+      return JSON.parse(parts.join(''));
+    } catch (err) {
+      await evaluateOnTarget(
+        wsUrl,
+        `(() => { if (window.__agUmCdpReadBuf) delete window.__agUmCdpReadBuf[${idJson}]; })()`,
+        1500
+      ).catch(() => {});
+      throw err;
     }
   }
 
@@ -4607,8 +5047,7 @@ export function createWindowBridgeController(options) {
               sawCdpTransport = true;
               const rpcResults = await executeRpcBatch(snap.rpcBatch, targetEndpointId);
               relayedRpcCount += rpcResults.length;
-              const deliverExpr = `${windowOverlayRef}?.[${overlayMethods.deliverRpc}]?.(${JSON.stringify(rpcResults)})`;
-              await evaluateOnTarget(wsUrl, deliverExpr);
+              await deliverRpcResultsToTarget(wsUrl, rpcResults);
             }
             return {
               alive: true,
@@ -4642,7 +5081,7 @@ export function createWindowBridgeController(options) {
           },
           targetEndpointId
         );
-        if (Number(initOut?.status || 200) === 200 && initOut?.body) {
+        if (Number(initOut?.status || 200) === 200 && initOut?.body && initOut.body.length <= 512 * 1024) {
           initialTelemetry = JSON.parse(initOut.body);
         }
       } catch {
@@ -4879,6 +5318,9 @@ export function createWindowBridgeController(options) {
         }
         const val = res?.result?.result?.value;
         if (val && val.ok === true) {
+          if (val.__chunked === true && val.chunkId) {
+            return await readChunkedCdpResult(wsUrl, val.chunkId, val.totalLength, evalTimeoutMs);
+          }
           return val.data ?? {};
         }
         lastError = new Error(val?.error || `Remote window RPC ${method} failed (${val?.status || 0})`);

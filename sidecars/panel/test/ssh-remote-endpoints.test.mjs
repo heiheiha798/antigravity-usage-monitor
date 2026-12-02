@@ -2619,5 +2619,169 @@ test('remote RPC enforces single Tier-1->Tier-2 deadline, clamps per-poll trajec
   assert.equal(bgSubFetchedPoll2.length, 2, 'subsequent poll drains 2 more historical subagents');
 });
 
+test('in-window GetCascadeTrajectory projection, >1MB chunked CDP transport, and remote incremental stepOffset sync', async (t) => {
+  // 1. Verify buildWindowRemoteRpcExpression strips heavy blobs (executorMetadatas/viewFile/codeAction) and chunks >1MB payloads
+  const bigBlob = 'A'.repeat(200_000);
+  const steps = [];
+  for (let i = 0; i < 40; i += 1) {
+    if (i % 2 === 0) {
+      steps.push({
+        type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        plannerResponse: {
+          response: bigBlob,
+          thinkingTokens: 10,
+          responseTokens: 40,
+          thinkingDuration: '0.5s',
+        },
+        metadata: {
+          createdAt: `2026-12-01T00:00:${String(i).padStart(2, '0')}Z`,
+          completedAt: `2026-12-01T00:00:${String(i + 1).padStart(2, '0')}Z`,
+          sourceTrajectoryStepInfo: { stepIndex: i },
+          modelUsage: { model: 'gemini-4-carbon-high', inputTokens: '100', outputTokens: '50' },
+        },
+      });
+    } else {
+      steps.push({
+        type: 'CORTEX_STEP_TYPE_VIEW_FILE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        viewFile: { absolutePathUri: 'file:///tmp/a.txt', content: bigBlob },
+        codeAction: { diff: bigBlob },
+        metadata: { createdAt: `2026-12-01T00:00:${String(i).padStart(2, '0')}Z` },
+      });
+    }
+  }
+  const fakeWindow = {
+    location: { origin: 'https://127.0.0.1:39913', host: '127.0.0.1:39913', protocol: 'https:' },
+    __APP_CONFIG__: { csrfToken: 'tok-proj' },
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        numTotalSteps: steps.length,
+        trajectory: {
+          cascadeId: 'proj-cid',
+          metadata: { createdAt: '2026-12-01T00:00:00Z' },
+          executorMetadatas: [{ huge: bigBlob }],
+          steps,
+          generatorMetadata: [{ stepIndices: [0], chatModel: { model: 'gemini-4-carbon-high', customMetadata: { huge: bigBlob } } }],
+        },
+      }),
+    }),
+  };
+  const projExpr = buildWindowRemoteRpcExpression('GetCascadeTrajectory', { cascadeId: 'proj-cid' }, 5000, '');
+  const projOut = await new Function('window', `return ${projExpr}`)(fakeWindow);
+  assert.equal(projOut.ok, true);
+  assert.equal(projOut.__chunked, undefined, 'projected 8MB payload shrinks well below 1MB');
+  assert.equal(projOut.data.trajectory.executorMetadatas, undefined, 'executorMetadatas stripped');
+  assert.equal(projOut.data.trajectory.steps.length, steps.length, 'step array length preserved');
+  assert.equal(projOut.data.trajectory.steps[1].viewFile, undefined, 'non-tail viewFile stripped');
+  assert.equal(projOut.data.trajectory.steps[0].plannerResponse.response, '1', 'visible text marker preserved without 200KB prose');
+  assert.equal(projOut.data.trajectory.generatorMetadata[0].chatModel.customMetadata, undefined, 'customMetadata stripped');
+
+  // Force >1MB slimmed payload via many steps with kept metadata -> returns __chunked descriptor
+  const hugeSteps = Array.from({ length: 6000 }, (_, i) => ({
+    type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: {
+      createdAt: '2026-12-01T00:00:00Z',
+      completedAt: '2026-12-01T00:00:02Z',
+      sourceTrajectoryStepInfo: { stepIndex: i },
+      modelUsage: { model: 'gemini-4-carbon-high', inputTokens: '100', outputTokens: '50' },
+    },
+  }));
+  fakeWindow.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      numTotalSteps: hugeSteps.length,
+      trajectory: { cascadeId: 'huge-cid', steps: hugeSteps, generatorMetadata: [] },
+    }),
+  });
+  const chunkedOut = await new Function('window', `return ${projExpr}`)(fakeWindow);
+  assert.equal(chunkedOut.ok, true);
+  assert.equal(chunkedOut.__chunked, true, '>1MB projected payload uses __chunked buffer');
+  assert.ok(chunkedOut.totalLength > 1_000_000);
+  assert.equal(fakeWindow.__agUmCdpReadBuf[chunkedOut.chunkId].length, chunkedOut.totalLength);
+  delete fakeWindow.__agUmCdpReadBuf[chunkedOut.chunkId];
+
+  // 2. Verify remote incremental sync uses GetCascadeTrajectorySteps(stepOffset) on subsequent polls
+  const h = backendHarness({ userStatus: { email: 'local@example.com' } });
+  const ep = h.registerRemoteEndpoint({
+    origin: 'https://127.0.0.1:43199',
+    csrfToken: '',
+    wsUrl: 'ws://127.0.0.1:9222/devtools/page/ssh-inc',
+    hostLabel: 'inc-ssh-host',
+    stableHostKey: 'inc-ssh-host',
+  });
+  const cid = '55555555-5555-4555-8555-000000000001';
+  const makeRemoteStep = (idx) => ({
+    type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: {
+      createdAt: new Date(Date.parse('2026-12-01T00:00:00Z') + idx * 2000).toISOString(),
+      completedAt: new Date(Date.parse('2026-12-01T00:00:00Z') + idx * 2000 + 1000).toISOString(),
+      generatorModel: 'gemini-4-carbon-high',
+      sourceTrajectoryStepInfo: { stepIndex: idx },
+      modelUsage: { model: 'gemini-4-carbon-high', inputTokens: '100', outputTokens: '50' },
+    },
+  });
+  const allSteps = Array.from({ length: 70 }, (_, i) => makeRemoteStep(i));
+  const rpcCalls = [];
+  let summaryStepCount = 70;
+  let summaryLastMod = '2026-12-01T00:05:00Z';
+
+  h.setRemoteWindowRpcInvoker(async (_ep, method, body) => {
+    rpcCalls.push({ method, body });
+    if (method === 'GetUserStatus') return { userStatus: { email: 'remote@example.com' } };
+    if (method === 'RetrieveUserQuotaSummary') return { response: { groups: [] } };
+    if (method === 'GetAllCascadeTrajectories') {
+      return {
+        trajectorySummaries: {
+          [cid]: {
+            stepCount: summaryStepCount,
+            createdTime: '2026-12-01T00:00:00Z',
+            lastModifiedTime: summaryLastMod,
+            status: 'CASCADE_RUN_STATUS_IDLE',
+          },
+        },
+      };
+    }
+    if (method === 'GetCascadeTrajectory') {
+      return {
+        numTotalSteps: allSteps.length,
+        trajectory: { cascadeId: cid, steps: allSteps, generatorMetadata: [] },
+      };
+    }
+    if (method === 'GetCascadeTrajectorySteps') {
+      const off = Number(body?.stepOffset || 0);
+      return { steps: allSteps.slice(off) };
+    }
+    if (method === 'GetCascadeTrajectoryGeneratorMetadata') {
+      return { generatorMetadata: [] };
+    }
+    return {};
+  });
+
+  // Poll 1: full GetCascadeTrajectory populates remoteIncrementalCursorMap
+  const p1Res = await h.executeTelemetryAction({ conversationId: cid, range: 'today' }, { endpointId: ep.id });
+  const p1 = JSON.parse(p1Res.body);
+  assert.equal(p1.activeConversation.recentSteps.length, 70);
+  assert.equal(rpcCalls.filter((c) => c.method === 'GetCascadeTrajectory').length, 1);
+
+  // Poll 2: append 2 new steps -> must use GetCascadeTrajectorySteps(stepOffset) without calling full GetCascadeTrajectory!
+  allSteps.push(makeRemoteStep(70), makeRemoteStep(71));
+  summaryStepCount = 72;
+  summaryLastMod = '2026-12-01T00:06:00Z';
+  rpcCalls.length = 0;
+
+  const p2Res = await h.executeTelemetryAction({ conversationId: cid, range: 'today' }, { endpointId: ep.id });
+  const p2 = JSON.parse(p2Res.body);
+  assert.equal(p2.activeConversation.recentSteps.length, 72);
+  assert.equal(rpcCalls.filter((c) => c.method === 'GetCascadeTrajectory').length, 0, 'incremental poll skips full GetCascadeTrajectory');
+  const incCall = rpcCalls.find((c) => c.method === 'GetCascadeTrajectorySteps');
+  assert.ok(incCall && incCall.body.stepOffset >= 65, 'incremental poll requests only tail via stepOffset');
+});
+
 
 

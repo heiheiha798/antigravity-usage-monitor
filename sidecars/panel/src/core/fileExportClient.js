@@ -51,7 +51,7 @@ export async function revealExportedFile(filePath) {
     const res = await callSidecarApi('/api/reveal-file', {
       method: 'POST',
       body: { filePath },
-      cdpTimeoutMs: 4000,
+      cdpTimeoutMs: 8000,
     });
     if (res?.ok) return true;
   } catch (err) {
@@ -61,7 +61,7 @@ export async function revealExportedFile(filePath) {
     const fallbackRes = await callSidecarApi('/api/settings', {
       method: 'POST',
       body: { __exportFileAction: 'reveal', payload: { filePath } },
-      cdpTimeoutMs: 4000,
+      cdpTimeoutMs: 8000,
     });
     return Boolean(fallbackRes?.ok);
   } catch {
@@ -75,7 +75,7 @@ async function requestLocalBackendExport(payload) {
     const res = await callSidecarApi('/api/export-file', {
       method: 'POST',
       body: payload,
-      cdpTimeoutMs: 6000,
+      cdpTimeoutMs: 10000,
     });
     if (res && res.ok && res.filePath) {
       return { res, remoteForbidden: false };
@@ -98,7 +98,7 @@ async function requestLocalBackendExport(payload) {
     const fallbackRes = await callSidecarApi('/api/settings', {
       method: 'POST',
       body: { __exportFileAction: 'save', payload },
-      cdpTimeoutMs: 6000,
+      cdpTimeoutMs: 10000,
     });
     if (fallbackRes && fallbackRes.ok && fallbackRes.filePath) {
       return { res: fallbackRes, remoteForbidden: false };

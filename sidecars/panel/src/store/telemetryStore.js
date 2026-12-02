@@ -1692,6 +1692,7 @@ async function requestTelemetry(params, force) {
     const payload = await callSidecarApi(`/api/telemetry?${params}`, {
       method: 'GET',
       abortKey: force ? 'telemetry-force' : 'telemetry-poll',
+      cdpTimeoutMs: force ? 20000 : 10000,
     });
 
     const active = payload?.activeConversation;

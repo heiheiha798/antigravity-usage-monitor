@@ -869,6 +869,8 @@ const stepTitleProbeMemo = new Map();
 const MAX_STEP_TITLE_PROBE_MEMO = 2048;
 const sqliteIncrementalCursorMap = new Map();
 const MAX_SQLITE_INCREMENTAL_CURSORS = 32;
+const remoteIncrementalCursorMap = new Map();
+const MAX_REMOTE_INCREMENTAL_CURSORS = 32;
 const activeTasksMemo = new Map();
 const MAX_ACTIVE_TASKS_MEMO = 32;
 const swarmManifestMemo = new Map();
@@ -1119,6 +1121,7 @@ export function clearScannerRuntimeMemos(endpointId = null, { totalHint = 0, arm
   transcriptBackfillMemo.clear();
   stepTitleProbeMemo.clear();
   sqliteIncrementalCursorMap.clear();
+  remoteIncrementalCursorMap.clear();
   activeTasksMemo.clear();
   swarmManifestMemo.clear();
   brainDirListingMemo.clear();
@@ -1136,6 +1139,17 @@ function setSqliteIncrementalCursor(cidLower, cursor) {
     if (oldestKey !== undefined) sqliteIncrementalCursorMap.delete(oldestKey);
   }
   sqliteIncrementalCursorMap.set(cidLower, cursor);
+}
+
+function setRemoteIncrementalCursor(cursorKey, cursor) {
+  if (!cursorKey) return;
+  remoteIncrementalCursorMap.delete(cursorKey);
+  if (!cursor) return;
+  if (remoteIncrementalCursorMap.size >= MAX_REMOTE_INCREMENTAL_CURSORS) {
+    const oldestKey = remoteIncrementalCursorMap.keys().next().value;
+    if (oldestKey !== undefined) remoteIncrementalCursorMap.delete(oldestKey);
+  }
+  remoteIncrementalCursorMap.set(cursorKey, cursor);
 }
 
 function readCachedActiveBackgroundTasks(cidLower, dbPath, diskFileSig) {
@@ -1424,6 +1438,178 @@ function buildSqliteIncrementalCursor({
     firstOwnUserPrompt: trajRes.firstOwnUserPrompt || '',
     rootConversationId: trajRes.rootConversationId || '',
     parentConversationId: trajRes.parentConversationId || '',
+    trajectoryMetadata: trajRes.trajectory?.metadata || null,
+  };
+}
+
+function buildRemoteIncrementalCursor({
+  trajRes,
+  rawSteps,
+  rawStepsUnfilteredLen,
+  generatorMeta,
+  extractedSteps,
+  mergedSteps,
+  rpcSwarmMeta,
+  prevCursor = null,
+}) {
+  if (!trajRes || rpcSwarmMeta) return null;
+  if (!Array.isArray(extractedSteps) || extractedSteps.length < 8) return null;
+  if (!Array.isArray(mergedSteps) || mergedSteps.some((st) => Boolean(st?.isReverted))) {
+    return null;
+  }
+  if (!trajRes.incremental && rawSteps.length !== rawStepsUnfilteredLen) {
+    return null;
+  }
+  if (!prevCursor && (!Array.isArray(rawSteps) || rawSteps.length < 64)) {
+    return null;
+  }
+
+  const baseOffset = prevCursor && trajRes.incremental ? Number(prevCursor.stableRawStepOffset || 0) : 0;
+  const errorRawIdxSet = new Set();
+  for (let i = 0; i < (rawSteps || []).length; i += 1) {
+    const s = rawSteps[i];
+    const t = String(s?.type || '').trim().toUpperCase();
+    if (
+      t === 'CORTEX_STEP_TYPE_ERROR_MESSAGE' ||
+      t === 'ERROR_MESSAGE' ||
+      Boolean(s?.errorMessage && typeof s.errorMessage === 'object')
+    ) {
+      const eIdx = Number(s?.idx ?? s?.metadata?.sourceTrajectoryStepInfo?.stepIndex ?? baseOffset + i);
+      if (Number.isFinite(eIdx)) errorRawIdxSet.add(eIdx);
+    }
+  }
+  const hasErrorBetween = (afterIdx, beforeIdx) => {
+    if (errorRawIdxSet.size === 0) return false;
+    for (const eIdx of errorRawIdxSet) {
+      if (eIdx > afterIdx && eIdx < beforeIdx) return true;
+    }
+    return false;
+  };
+  let cutModelPos = -1;
+  for (let i = extractedSteps.length - 3; i >= 0; i -= 1) {
+    const cand = extractedSteps[i];
+    const nextModel = extractedSteps[i + 1];
+    if (
+      cand &&
+      cand.isComplete === true &&
+      !cand.isCompactionStep &&
+      Number.isFinite(Number(cand.stepIndex)) &&
+      Number.isFinite(Number(nextModel?.stepIndex)) &&
+      !hasErrorBetween(Number(cand.stepIndex), Number(nextModel.stepIndex))
+    ) {
+      cutModelPos = i;
+      break;
+    }
+  }
+  if (cutModelPos < 4) return null;
+
+  const cutStep = extractedSteps[cutModelPos];
+  const stableRawIdx = Math.floor(Number(cutStep.stepIndex));
+  const stableRawStepOffset = stableRawIdx + 1;
+
+  let prefixSubagentRefs = [];
+  let hasHumanUserTurn = Boolean(prevCursor?.hasHumanUserTurn);
+  let lastCompactionStepIdx = Number.isFinite(Number(prevCursor?.lastCompactionStepIdx))
+    ? Number(prevCursor.lastCompactionStepIdx)
+    : -1;
+  if (prevCursor && trajRes.incremental) {
+    const newlyFrozenRaw = [];
+    for (let i = 0; i < (rawSteps || []).length; i += 1) {
+      const s = rawSteps[i];
+      const idx = Number(s?.idx ?? s?.metadata?.sourceTrajectoryStepInfo?.stepIndex ?? baseOffset + i);
+      if (!Number.isFinite(idx) || idx > stableRawIdx) break;
+      newlyFrozenRaw.push(s);
+      if (
+        !hasHumanUserTurn &&
+        (s?.type === 'CORTEX_STEP_TYPE_USER_INPUT' ||
+          s?.type === 'USER_INPUT' ||
+          (s?.userInput && typeof s.userInput === 'object'))
+      ) {
+        hasHumanUserTurn = true;
+      }
+    }
+    const nextTaskSteps = resolveTurnTaskStepsFromRaw(rawSteps, prevCursor.lastTaskSteps || null);
+    if (newlyFrozenRaw.length === 0) {
+      return {
+        ...prevCursor,
+        stepsRef: new WeakRef(mergedSteps),
+        lastTaskSteps: nextTaskSteps || null,
+      };
+    }
+    const mergedRefs = Array.isArray(prevCursor.prefixSubagentRefs)
+      ? prevCursor.prefixSubagentRefs.slice()
+      : [];
+    const seen = new Set(mergedRefs.map((r) => r.cascadeId));
+    for (const r of extractSubagentRefsFromSteps(newlyFrozenRaw)) {
+      if (!seen.has(r.cascadeId)) {
+        seen.add(r.cascadeId);
+        mergedRefs.push(r);
+      }
+    }
+    prefixSubagentRefs = mergedRefs;
+  } else {
+    const prefixRaw = [];
+    for (let i = 0; i < rawSteps.length; i += 1) {
+      const s = rawSteps[i];
+      const idx = Number(s?.idx ?? s?.metadata?.sourceTrajectoryStepInfo?.stepIndex ?? i);
+      if (!Number.isFinite(idx) || idx > stableRawIdx) break;
+      prefixRaw.push(s);
+      if (
+        !hasHumanUserTurn &&
+        (s?.type === 'CORTEX_STEP_TYPE_USER_INPUT' ||
+          s?.type === 'USER_INPUT' ||
+          (s?.userInput && typeof s.userInput === 'object'))
+      ) {
+        hasHumanUserTurn = true;
+      }
+    }
+    if (prefixRaw.length === 0) return null;
+    prefixSubagentRefs = extractSubagentRefsFromSteps(prefixRaw);
+  }
+
+  for (let i = 0; i <= cutModelPos; i += 1) {
+    const st = extractedSteps[i];
+    if (st?.isCompactionStep && Number.isFinite(Number(st.stepIndex))) {
+      lastCompactionStepIdx = Math.max(lastCompactionStepIdx, Number(st.stepIndex));
+    }
+  }
+
+  const stableModelStepsCount = cutModelPos + 1;
+  const turnCounter = Number.isFinite(Number(cutStep.turnIndex)) ? Number(cutStep.turnIndex) : 0;
+  const activeTurnIndex = cutStep.turnIndex ?? null;
+  const orchSet = new Set([
+    ...(Array.isArray(prevCursor?.orchestratorExecModels) ? prevCursor.orchestratorExecModels : []),
+    ...collectOrchestratorExecModelsFromRaw(rawSteps, generatorMeta),
+  ]);
+  const totalGenMetaCount =
+    prevCursor && trajRes.incremental
+      ? Number(prevCursor.stableGenMetaOffset || 0) + (generatorMeta?.length || 0)
+      : generatorMeta?.length || 0;
+  const stableGenMetaOffset = Math.max(0, totalGenMetaCount - 8);
+  const lastTaskSteps = resolveTurnTaskStepsFromRaw(
+    rawSteps,
+    prevCursor?.lastTaskSteps || null
+  );
+
+  return {
+    stepsRef: new WeakRef(mergedSteps),
+    stableRawIdx,
+    stableRawStepOffset,
+    stableModelStepsCount,
+    stableGenMetaOffset,
+    turnCounter,
+    activeTurnIndex,
+    hasHumanUserTurn,
+    lastCompactionStepIdx,
+    lastKnownGmStepIdx: stableRawIdx,
+    orchestratorExecModels: Array.from(orchSet),
+    lastExplicitDonorStep: findLastExplicitDonorStep(extractedSteps, stableModelStepsCount),
+    lastTaskSteps,
+    prefixSubagentRefs,
+    isSideQuestion: Boolean(trajRes.isSideQuestion),
+    trajectoryType: Number(trajRes.trajectoryType || trajRes.trajectory?.trajectoryType || 0),
+    forkParentConversationId: trajRes.forkParentConversationId || '',
+    firstOwnUserPrompt: trajRes.firstOwnUserPrompt || '',
     trajectoryMetadata: trajRes.trajectory?.metadata || null,
   };
 }
@@ -3701,6 +3887,130 @@ export async function enumerateAndSyncConversations({
                 }
               }
             }
+            let usedIncrementalRemote = false;
+            const remoteCursorKey = isRemote ? `${String(endpoint?.id || 'remote')}::${cidLower}` : '';
+            if (!trajRes && isRemote && !endpoint?._remoteIncrementalUnsupported) {
+              const candCursor = remoteIncrementalCursorMap.get(remoteCursorKey) || null;
+              const canUseRemoteIncremental = Boolean(
+                candCursor &&
+                  prev &&
+                  prev.steps === candCursor.stepsRef.deref() &&
+                  !prev.offlineTranscriptFallback &&
+                  prev.contextLimitTelemetry &&
+                  prev.speedClearedTelemetry &&
+                  prev.turnRailTelemetry &&
+                  Number(prev.contextGroupsTelemetry || 0) >= 3 &&
+                  prev.anomalyTelemetry &&
+                  prev.imageGenTelemetry &&
+                  !hasMissingStepFields(prev) &&
+                  !hasMissingTurnRailFields(prev) &&
+                  Array.isArray(prev.subagentRefs) &&
+                  !prev.swarmMeta &&
+                  prev.steps.length >= candCursor.stableModelStepsCount &&
+                  Number(conv.rawStepCount || 0) >= candCursor.stableRawStepOffset
+              );
+              if (canUseRemoteIncremental) {
+                const incTimeoutMs = Math.min(
+                  REMOTE_TRAJECTORY_RPC_TIMEOUT_MS,
+                  Math.max(REMOTE_MIN_REMAINING_BUDGET_MS, getRemoteRemainingBudgetMs())
+                );
+                try {
+                  const [stepsRes, gmRes] = await Promise.all([
+                    callLsRpc(
+                      'GetCascadeTrajectorySteps',
+                      { cascadeId: conv.cascadeId, stepOffset: candCursor.stableRawStepOffset },
+                      incTimeoutMs,
+                      endpoint
+                    ),
+                    callLsRpc(
+                      'GetCascadeTrajectoryGeneratorMetadata',
+                      { cascadeId: conv.cascadeId, generatorMetadataOffset: candCursor.stableGenMetaOffset },
+                      incTimeoutMs,
+                      endpoint
+                    ).catch(() => ({ generatorMetadata: [] })),
+                  ]);
+                  if (shouldAbort?.()) return;
+                  const rawTailSteps = Array.isArray(stepsRes?.steps) ? stepsRes.steps : null;
+                  const rawTailGm = Array.isArray(gmRes?.generatorMetadata) ? gmRes.generatorMetadata : [];
+                  if (rawTailSteps && rawTailSteps.length > 0) {
+                    const firstIdx = rawTailSteps[0]?.metadata?.sourceTrajectoryStepInfo?.stepIndex;
+                    const serverIgnoredOffset =
+                      (firstIdx !== undefined &&
+                        Number.isFinite(Number(firstIdx)) &&
+                        Number(firstIdx) < candCursor.stableRawStepOffset - 1) ||
+                      (Number(conv.rawStepCount || 0) > 0 &&
+                        rawTailSteps.length >= Number(conv.rawStepCount) &&
+                        candCursor.stableRawStepOffset >= 32);
+                    if (serverIgnoredOffset) {
+                      if (endpoint) endpoint._remoteIncrementalUnsupported = true;
+                    } else {
+                      const normalizedTail = rawTailSteps.map((s, localIdx) => {
+                        if (!s || typeof s !== 'object') return s;
+                        const globalIdx =
+                          s.metadata?.sourceTrajectoryStepInfo?.stepIndex ??
+                          candCursor.stableRawStepOffset + localIdx;
+                        if (s.metadata?.sourceTrajectoryStepInfo?.stepIndex !== undefined) {
+                          return s;
+                        }
+                        return {
+                          ...s,
+                          idx: globalIdx,
+                          metadata: {
+                            ...(s.metadata || {}),
+                            sourceTrajectoryStepInfo: {
+                              ...(s.metadata?.sourceTrajectoryStepInfo || {}),
+                              stepIndex: globalIdx,
+                            },
+                          },
+                        };
+                      });
+                      const filteredTail = filterClonedTrajectorySteps(normalizedTail, rawTailGm, cidLower);
+                      const tailSwarm = extractSwarmMetaFromSteps(filteredTail.steps);
+                      if (filteredTail.steps.length === normalizedTail.length && !tailSwarm) {
+                        const tailModelSteps = extractModelSteps(
+                          filteredTail.steps,
+                          filteredTail.generatorMeta,
+                          {
+                            turnCounter: candCursor.turnCounter,
+                            activeTurnIndex: candCursor.activeTurnIndex,
+                            hasHumanUserTurn: candCursor.hasHumanUserTurn,
+                            lastCompactionStepIdx: candCursor.lastCompactionStepIdx,
+                            lastKnownGmStepIdx: candCursor.lastKnownGmStepIdx,
+                            orchestratorExecModels: candCursor.orchestratorExecModels,
+                            lastExplicitDonorStep: candCursor.lastExplicitDonorStep,
+                          }
+                        );
+                        if (tailModelSteps.length > 0) {
+                          trajRes = {
+                            incremental: true,
+                            cascadeId: conv.cascadeId,
+                            numTotalSteps: candCursor.stableRawStepOffset + filteredTail.steps.length,
+                            isSideQuestion: candCursor.isSideQuestion,
+                            trajectoryType: candCursor.trajectoryType,
+                            forkParentConversationId: candCursor.forkParentConversationId,
+                            firstOwnUserPrompt: candCursor.firstOwnUserPrompt,
+                            trajectory: {
+                              metadata: candCursor.trajectoryMetadata || {},
+                              steps: filteredTail.steps,
+                              generatorMetadata: filteredTail.generatorMeta,
+                            },
+                          };
+                          usedIncrementalSqlite = true;
+                          usedIncrementalRemote = true;
+                          prevCursorForInc = candCursor;
+                          incrementalTailModelSteps = tailModelSteps;
+                        }
+                      }
+                    }
+                  }
+                } catch (incErr) {
+                  const incMsg = String(incErr?.message || '');
+                  if (/\b(?:404|501)\b|unimplemented|not allowed|not found|unknown method/i.test(incMsg)) {
+                    if (endpoint) endpoint._remoteIncrementalUnsupported = true;
+                  }
+                }
+              }
+            }
             if (!trajRes) {
               const rpcTimeoutMs = isRemote
                 ? Math.min(
@@ -3723,7 +4033,7 @@ export async function enumerateAndSyncConversations({
               throw new Error('Trajectory steps unavailable');
             }
             const rawStepsUnfiltered = trajRes.trajectory.steps;
-            if (!loadedViaSqlite && Number(trajRes.numTotalSteps) > rawStepsUnfiltered.length) {
+            if (!loadedViaSqlite && !usedIncrementalRemote && Number(trajRes.numTotalSteps) > rawStepsUnfiltered.length) {
               if (rawStepsUnfiltered.length > 0) {
                 partialTailSteps = rawStepsUnfiltered;
                 const tailIdx =
@@ -3735,7 +4045,7 @@ export async function enumerateAndSyncConversations({
             }
             activeCooldownMap.delete(cooldownKey);
             const rawGenMeta = trajRes?.trajectory?.generatorMetadata || [];
-            const { steps: rawSteps, generatorMeta } = loadedViaSqlite
+            const { steps: rawSteps, generatorMeta } = loadedViaSqlite || usedIncrementalRemote
               ? { steps: rawStepsUnfiltered, generatorMeta: rawGenMeta }
               : filterClonedTrajectorySteps(rawStepsUnfiltered, rawGenMeta, cidLower);
             if (!isRemote && !loadedViaSqlite) {
@@ -4027,6 +4337,18 @@ export async function enumerateAndSyncConversations({
                 prevCursor: usedIncrementalSqlite ? prevCursorForInc : null,
               });
               setSqliteIncrementalCursor(cidLower, nextCursor);
+            } else if (isRemote) {
+              const nextRemoteCursor = buildRemoteIncrementalCursor({
+                trajRes,
+                rawSteps,
+                rawStepsUnfilteredLen: rawStepsUnfiltered.length,
+                generatorMeta,
+                extractedSteps: steps,
+                mergedSteps: cacheEntry.steps,
+                rpcSwarmMeta,
+                prevCursor: usedIncrementalRemote ? prevCursorForInc : null,
+              });
+              setRemoteIncrementalCursor(remoteCursorKey, nextRemoteCursor);
             } else {
               sqliteIncrementalCursorMap.delete(cidLower);
             }
