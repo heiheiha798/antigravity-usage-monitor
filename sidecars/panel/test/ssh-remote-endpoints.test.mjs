@@ -3331,5 +3331,212 @@ test('Desktop Remote-SSH resolves stableHostKey from ssh_windows.json (single & 
   }
 });
 
+test('Remote incremental sync survives cold-start/rehydration and running/completed /compact without falling back to full GetCascadeTrajectory', async () => {
+  const h = backendHarness({ userStatus: { email: 'local@example.com' } });
+  const ep = h.registerRemoteEndpoint({
+    origin: 'https://127.0.0.1:43201',
+    csrfToken: '',
+    wsUrl: 'ws://127.0.0.1:9222/devtools/page/ssh-compact-inc',
+    hostLabel: 'compact-ssh-host',
+    stableHostKey: 'compact-ssh-host',
+  });
+  const cid = '66666666-6666-4666-8666-000000000001';
+  const baseMs = Date.parse('2026-12-03T10:00:00Z');
+  const makeRemoteStep = (idx) => ({
+    type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: {
+      createdAt: new Date(baseMs + idx * 2000).toISOString(),
+      completedAt: new Date(baseMs + idx * 2000 + 1000).toISOString(),
+      generatorModel: 'gemini-4-carbon-high',
+      sourceTrajectoryStepInfo: { stepIndex: idx },
+      modelUsage: { model: 'gemini-4-carbon-high', inputTokens: '1200', outputTokens: '120' },
+    },
+  });
+  const makeGenMeta = (stepIdx) => ({
+    stepIndices: [stepIdx],
+    chatModel: {
+      model: 'gemini-4-carbon-high',
+      usage: { inputTokens: '1200', outputTokens: '120' },
+    },
+  });
+
+  const allSteps = [
+    {
+      type: 'CORTEX_STEP_TYPE_USER_INPUT',
+      status: 'CORTEX_STEP_STATUS_DONE',
+      userInput: { userResponse: 'Investigate remote compact crash' },
+      metadata: {
+        createdAt: new Date(baseMs - 1000).toISOString(),
+        sourceTrajectoryStepInfo: { stepIndex: 0 },
+      },
+    },
+    ...Array.from({ length: 69 }, (_, i) => makeRemoteStep(i + 1)),
+  ];
+  const allGenMeta = Array.from({ length: 69 }, (_, i) => makeGenMeta(i + 1));
+  const rpcCalls = [];
+  let summaryStatus = 'CASCADE_RUN_STATUS_IDLE';
+  let summaryLastMod = new Date(baseMs + 70 * 2000).toISOString();
+
+  h.setRemoteWindowRpcInvoker(async (_ep, method, body) => {
+    rpcCalls.push({ method, body });
+    if (method === 'GetUserStatus') return { userStatus: { email: 'remote@example.com' } };
+    if (method === 'RetrieveUserQuotaSummary') return { response: { groups: [] } };
+    if (method === 'GetAllCascadeTrajectories') {
+      return {
+        trajectorySummaries: {
+          [cid]: {
+            stepCount: allSteps.length,
+            createdTime: new Date(baseMs - 1000).toISOString(),
+            lastModifiedTime: summaryLastMod,
+            status: summaryStatus,
+          },
+        },
+      };
+    }
+    if (method === 'GetCascadeTrajectory') {
+      return {
+        numTotalSteps: allSteps.length,
+        trajectory: { cascadeId: cid, steps: allSteps, generatorMetadata: allGenMeta },
+      };
+    }
+    if (method === 'GetCascadeTrajectorySteps') {
+      const off = Number(body?.stepOffset || 0);
+      return { steps: allSteps.slice(off) };
+    }
+    if (method === 'GetCascadeTrajectoryGeneratorMetadata') {
+      const off = Number(body?.generatorMetadataOffset || 0);
+      return { generatorMetadata: allGenMeta.slice(off) };
+    }
+    return {};
+  });
+
+  // Poll 1: initial full fetch builds cache + remoteIncMeta
+  const p1 = JSON.parse(
+    (await h.executeTelemetryAction({ conversationId: cid, range: 'all' }, { endpointId: ep.id })).body
+  );
+  assert.equal(p1.activeConversation.recentSteps.length, 69);
+  assert.equal(rpcCalls.filter((c) => c.method === 'GetCascadeTrajectory').length, 1);
+  const store = h.getEndpointCacheStore(ep.id);
+  const cachedAfterP1 = store.getCachedTrajectory(cid);
+  assert.ok(cachedAfterP1?.remoteIncMeta, 'remoteIncMeta should be persisted on cacheEntry');
+  assert.ok(
+    cachedAfterP1.remoteIncMeta.stableGenMetaOffset >= 55,
+    `expected persisted stableGenMetaOffset >= 55, got ${cachedAfterP1.remoteIncMeta.stableGenMetaOffset}`
+  );
+
+  // Poll 2: running /compact (CHECKPOINT without modelUsage yet) stays incremental (0 full fetches)
+  allSteps.push({
+    type: 'CORTEX_STEP_TYPE_CHECKPOINT',
+    status: 'CORTEX_STEP_STATUS_RUNNING',
+    checkpoint: {},
+    metadata: {
+      createdAt: new Date(baseMs + 70 * 2000).toISOString(),
+      sourceTrajectoryStepInfo: { stepIndex: 70 },
+    },
+  });
+  summaryStatus = 'CASCADE_RUN_STATUS_RUNNING';
+  summaryLastMod = new Date(baseMs + 71 * 2000).toISOString();
+  rpcCalls.length = 0;
+
+  const p2 = JSON.parse(
+    (await h.executeTelemetryAction({ conversationId: cid, range: 'all' }, { endpointId: ep.id })).body
+  );
+  assert.equal(
+    rpcCalls.filter((c) => c.method === 'GetCascadeTrajectory').length,
+    0,
+    'running /compact must not trigger full GetCascadeTrajectory'
+  );
+  assert.equal(rpcCalls.filter((c) => c.method === 'GetCascadeTrajectorySteps').length, 1);
+  assert.equal(p2.activeConversation.recentSteps.length, 69, 'running /compact retains cached model steps');
+
+  // Poll 3 & Poll 4: completed /compact + post-compaction model steps stay incremental and advance past checkpoint
+  allSteps[70] = {
+    type: 'CORTEX_STEP_TYPE_CHECKPOINT',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    checkpoint: {},
+    metadata: {
+      createdAt: new Date(baseMs + 70 * 2000).toISOString(),
+      completedAt: new Date(baseMs + 75 * 2000).toISOString(),
+      generatorModel: 'gemini-4-carbon-high',
+      sourceTrajectoryStepInfo: { stepIndex: 70 },
+      modelUsage: { model: 'gemini-4-carbon-high', inputTokens: '5000', outputTokens: '800' },
+    },
+  };
+  allGenMeta.push(makeGenMeta(70));
+  allSteps.push(makeRemoteStep(71), makeRemoteStep(72), makeRemoteStep(73));
+  allGenMeta.push(makeGenMeta(71), makeGenMeta(72), makeGenMeta(73));
+  summaryStatus = 'CASCADE_RUN_STATUS_IDLE';
+  summaryLastMod = new Date(baseMs + 76 * 2000).toISOString();
+  rpcCalls.length = 0;
+
+  const p3 = JSON.parse(
+    (await h.executeTelemetryAction({ conversationId: cid, range: 'all' }, { endpointId: ep.id })).body
+  );
+  assert.equal(rpcCalls.filter((c) => c.method === 'GetCascadeTrajectory').length, 0);
+  assert.equal(p3.activeConversation.recentSteps.length, 73);
+  const compStep = p3.activeConversation.recentSteps.find((s) => s.stepIndex === 70);
+  assert.equal(compStep?.isCompactionStep, true, 'compaction step should be extracted incrementally');
+  assert.equal(
+    store.getCachedTrajectory(cid)?.remoteIncMeta?.lastCompactionStepIdx,
+    70,
+    'cursor advancing past completed compaction should record lastCompactionStepIdx=70'
+  );
+
+  // Poll 5: simulate restart / LRU re-hydration (clear remoteIncrementalCursorMap + clone steps array) WITH remoteIncMeta
+  const persistedSnapshot = JSON.parse(JSON.stringify(store.getCachedTrajectory(cid)));
+  h.clearRuntimeCaches();
+  store.setCachedTrajectory(cid, persistedSnapshot);
+  allSteps.push(makeRemoteStep(74));
+  allGenMeta.push(makeGenMeta(74));
+  summaryLastMod = new Date(baseMs + 78 * 2000).toISOString();
+  rpcCalls.length = 0;
+
+  const p5 = JSON.parse(
+    (await h.executeTelemetryAction({ conversationId: cid, range: 'all' }, { endpointId: ep.id })).body
+  );
+  assert.equal(
+    rpcCalls.filter((c) => c.method === 'GetCascadeTrajectory').length,
+    0,
+    'cold-start with persisted remoteIncMeta must seed cursor and skip full GetCascadeTrajectory'
+  );
+  const gmCallP5 = rpcCalls.find((c) => c.method === 'GetCascadeTrajectoryGeneratorMetadata');
+  assert.ok(
+    gmCallP5 && Number(gmCallP5.body?.generatorMetadataOffset || 0) >= 60,
+    `expected cold-start generatorMetadataOffset >= 60 from remoteIncMeta, got ${gmCallP5?.body?.generatorMetadataOffset}`
+  );
+  assert.equal(p5.activeConversation.recentSteps.length, 74);
+
+  // Poll 6: simulate cold-start on legacy SQLite cache WITHOUT remoteIncMeta
+  const legacySnapshot = JSON.parse(JSON.stringify(store.getCachedTrajectory(cid)));
+  delete legacySnapshot.remoteIncMeta;
+  h.clearRuntimeCaches();
+  store.setCachedTrajectory(cid, legacySnapshot);
+  allSteps.push(makeRemoteStep(75));
+  allGenMeta.push(makeGenMeta(75));
+  summaryLastMod = new Date(baseMs + 80 * 2000).toISOString();
+  rpcCalls.length = 0;
+
+  const p6 = JSON.parse(
+    (await h.executeTelemetryAction({ conversationId: cid, range: 'all' }, { endpointId: ep.id })).body
+  );
+  assert.equal(
+    rpcCalls.filter((c) => c.method === 'GetCascadeTrajectory').length,
+    0,
+    'cold-start on legacy cache without remoteIncMeta must still bootstrap incrementally'
+  );
+  const gmCallP6 = rpcCalls.find((c) => c.method === 'GetCascadeTrajectoryGeneratorMetadata');
+  assert.equal(
+    Number(gmCallP6?.body?.generatorMetadataOffset ?? -1),
+    0,
+    'legacy cache bootstrap falls back safely to generatorMetadataOffset=0 once'
+  );
+  assert.equal(p6.activeConversation.recentSteps.length, 75);
+  assert.ok(
+    Number(store.getCachedTrajectory(cid)?.remoteIncMeta?.stableGenMetaOffset || 0) >= 65,
+    'legacy cache bootstrap must persist upgraded remoteIncMeta for future restarts'
+  );
+});
+
 
 

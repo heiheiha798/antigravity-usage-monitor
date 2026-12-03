@@ -1687,7 +1687,7 @@ export function buildWindowRemoteRpcExpression(method, body = {}, timeoutMs = 50
           };
           const slimGenMetaList = (gmList, keepPromptStepSet) => {
             if (!Array.isArray(gmList)) return [];
-            const tailStart = Math.max(0, gmList.length - 5);
+            const tailStart = Math.max(0, gmList.length - 8);
             return gmList.map((g, idx) => {
               if (!g || typeof g !== 'object') return g;
               const out = {};
