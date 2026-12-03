@@ -67,6 +67,7 @@ import {
   resolveOverlayCtxInspectorAgentId,
   resolveScopedConversation,
   selectConversation,
+  setOverlayStepsDemand,
   startAsyncTelemetryLoop,
   stopAsyncTelemetryLoop,
   telemetryStore,
@@ -156,6 +157,7 @@ export function mountWindowOverlay() {
 
   let disposed = false;
   let popoverOpen = false;
+  setOverlayStepsDemand(carryOverPopoverOpen);
   let tooltipOpen = false;
   let multiOpen = false;
   let multiPinned = false;
@@ -1620,8 +1622,16 @@ export function mountWindowOverlay() {
     }
     if (popoverOpen === targetOpen) return;
     popoverOpen = targetOpen;
+    setOverlayStepsDemand(popoverOpen);
     if (popoverOpen) {
       ensureAppMounted();
+      const curTel = telemetryStore.getState().telemetry;
+      if (
+        curTel?.stepsOmitted ||
+        (curTel?.activeConversation && !Array.isArray(curTel.activeConversation.recentSteps))
+      ) {
+        void fetchTelemetry({ force: false });
+      }
     }
     patchClasses(capsuleBtn, { 'is-open': popoverOpen });
     patchClasses(popoverEl, { 'is-instant': Boolean(instant && popoverOpen) });
@@ -2351,6 +2361,7 @@ export function mountWindowOverlay() {
       }
       stopPolling();
       stopAsyncTelemetryLoop();
+      setOverlayStepsDemand(false);
       unsubStore();
       unsubUiScope();
       unsubI18n();

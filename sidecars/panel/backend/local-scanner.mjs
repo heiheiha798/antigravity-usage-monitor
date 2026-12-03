@@ -1453,14 +1453,14 @@ function buildRemoteIncrementalCursor({
   prevCursor = null,
 }) {
   if (!trajRes || rpcSwarmMeta) return null;
-  if (!Array.isArray(extractedSteps) || extractedSteps.length < 8) return null;
+  if (!Array.isArray(extractedSteps) || extractedSteps.length < 4) return null;
   if (!Array.isArray(mergedSteps) || mergedSteps.some((st) => Boolean(st?.isReverted))) {
     return null;
   }
   if (!trajRes.incremental && rawSteps.length !== rawStepsUnfilteredLen) {
     return null;
   }
-  if (!prevCursor && (!Array.isArray(rawSteps) || rawSteps.length < 64)) {
+  if (!prevCursor && (!Array.isArray(rawSteps) || rawSteps.length < 16)) {
     return null;
   }
 
@@ -1504,7 +1504,7 @@ function buildRemoteIncrementalCursor({
       break;
     }
   }
-  if (cutModelPos < 4) return null;
+  if (cutModelPos < 2) return null;
 
   const cutStep = extractedSteps[cutModelPos];
   const stableRawIdx = Math.floor(Number(cutStep.stepIndex));
@@ -1688,7 +1688,7 @@ function buildSeedRemoteIncrementalCursorFromCachedEntry(prev, conv = null) {
   if (!prev || typeof prev !== 'object') return null;
   if (prev._coldSteps) return null;
   if (prev.offlineTranscriptFallback || prev.swarmMeta) return null;
-  if (!Array.isArray(prev.steps) || prev.steps.length < 8) return null;
+  if (!Array.isArray(prev.steps) || prev.steps.length < 4) return null;
   if (!Array.isArray(prev.subagentRefs)) return null;
   if (
     !prev.contextLimitTelemetry ||
@@ -1706,7 +1706,7 @@ function buildSeedRemoteIncrementalCursorFromCachedEntry(prev, conv = null) {
     Number(conv?.rawStepCount || 0),
     lastStepIdx != null && Number.isFinite(Number(lastStepIdx)) ? Number(lastStepIdx) + 1 : 0
   );
-  if (rawCount < 64) return null;
+  if (rawCount < 16) return null;
   if (prev.steps.some((st) => Boolean(st?.isReverted))) return null;
 
   let cutModelPos = -1;
@@ -1728,7 +1728,7 @@ function buildSeedRemoteIncrementalCursorFromCachedEntry(prev, conv = null) {
       break;
     }
   }
-  if (cutModelPos < 4) return null;
+  if (cutModelPos < 2) return null;
 
   const cutStep = prev.steps[cutModelPos];
   const stableRawIdx = Math.floor(Number(cutStep.stepIndex));
@@ -4131,9 +4131,14 @@ export async function enumerateAndSyncConversations({
                         Number(firstIdx) < candCursor.stableRawStepOffset - 1) ||
                       (Number(conv.rawStepCount || 0) > 0 &&
                         rawTailSteps.length >= Number(conv.rawStepCount) &&
-                        candCursor.stableRawStepOffset >= 32);
+                        candCursor.stableRawStepOffset >= 8);
                     if (serverIgnoredOffset) {
-                      if (endpoint) endpoint._remoteIncrementalUnsupported = true;
+                      if (endpoint && !endpoint._remoteIncrementalUnsupported) {
+                        endpoint._remoteIncrementalUnsupported = true;
+                        console.warn(
+                          `[remote-inc] Server ignored stepOffset=${candCursor.stableRawStepOffset} (firstIdx=${firstIdx}, tailLen=${rawTailSteps.length}, rawCount=${conv.rawStepCount}) on ${endpoint.id || 'remote'}; falling back to full GetCascadeTrajectory`
+                        );
+                      }
                     } else {
                       const normalizedTail = rawTailSteps.map((s, localIdx) => {
                         if (!s || typeof s !== 'object') return s;
@@ -4228,7 +4233,12 @@ export async function enumerateAndSyncConversations({
                 } catch (incErr) {
                   const incMsg = String(incErr?.message || '');
                   if (/\b(?:404|501)\b|unimplemented|not allowed|not found|unknown method/i.test(incMsg)) {
-                    if (endpoint) endpoint._remoteIncrementalUnsupported = true;
+                    if (endpoint && !endpoint._remoteIncrementalUnsupported) {
+                      endpoint._remoteIncrementalUnsupported = true;
+                      console.warn(
+                        `[remote-inc] GetCascadeTrajectorySteps unsupported on ${endpoint.id || 'remote'}: ${incMsg.slice(0, 160)}`
+                      );
+                    }
                   }
                 }
               }

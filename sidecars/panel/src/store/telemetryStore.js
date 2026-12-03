@@ -237,6 +237,15 @@ const consumptionRangeCache = new Map();
 const conversationViewCache = new Map();
 let lastReceivedSteps = null;
 let lastReceivedConversationList = null;
+let overlayStepsDemanded = false;
+
+export function setOverlayStepsDemand(needed) {
+  overlayStepsDemanded = Boolean(needed);
+}
+
+function shouldOmitOverlaySteps() {
+  return isWindowOverlayMode() && !overlayStepsDemanded;
+}
 let loopActive = false;
 let loopIntervalMs = 2000;
 let loopTickFn = null;
@@ -323,7 +332,7 @@ function syncConsumptionCacheScope(payload) {
 function recordConversationViewToCache(payload) {
   const active = payload?.activeConversation;
   const cidLower = String(active?.cascadeId || '').trim().toLowerCase();
-  if (!cidLower || !Array.isArray(active?.recentSteps)) return;
+  if (!cidLower || payload?.stepsOmitted || !Array.isArray(active?.recentSteps)) return;
   let stepCount = Array.isArray(active?.recentSteps) ? active.recentSteps.length : 0;
   if (Array.isArray(active?.agents)) {
     for (const ag of active.agents) {
@@ -669,6 +678,7 @@ export const normalizeClientDisplayCurrency = normalizeDisplayCurrency;
 export function isEquivalentTelemetry(prev, next) {
   if (!prev || !next) return false;
   if (prev === next) return true;
+  if (Boolean(prev.stepsOmitted) !== Boolean(next.stepsOmitted)) return false;
 
   const sameArr = (a, b) => {
     if (a === b) return true;
@@ -1685,8 +1695,15 @@ async function requestTelemetry(params, force) {
   }
 
   try {
-    const previousSteps = lastReceivedSteps || readDisplaySteps(telemetryStore.getState().telemetry);
-    params.set('stepRevision', previousSteps?.revision || '');
+    const omitSteps = shouldOmitOverlaySteps();
+    const previousSteps = omitSteps
+      ? null
+      : lastReceivedSteps || readDisplaySteps(telemetryStore.getState().telemetry);
+    if (omitSteps) {
+      params.set('includeSteps', '0');
+    } else {
+      params.set('stepRevision', previousSteps?.revision || '');
+    }
     const previousList = force ? null : lastReceivedConversationList;
     params.set('conversationsRevision', previousList?.revision || '');
     const payload = await callSidecarApi(`/api/telemetry?${params}`, {
@@ -1716,7 +1733,7 @@ async function requestTelemetry(params, force) {
     if (reqSeq !== latestRequestSeq) {
       return payload;
     }
-    lastReceivedSteps = readDisplaySteps(payload);
+    lastReceivedSteps = payload?.stepsOmitted ? null : readDisplaySteps(payload);
     lastReceivedConversationList = payload?.conversationsRevision && Array.isArray(payload.conversations)
       ? { revision: payload.conversationsRevision, conversations: payload.conversations }
       : null;
@@ -2017,7 +2034,12 @@ export async function selectConversation(
     if (current.customEndMs > 0) params.set('endMs', String(current.customEndMs));
   }
   params.set('stepDetails', 'display');
-  params.set('stepRevision', cachedSteps?.revision || '');
+  const omitStepsOnSwitch = shouldOmitOverlaySteps();
+  if (omitStepsOnSwitch) {
+    params.set('includeSteps', '0');
+  } else {
+    params.set('stepRevision', cachedSteps?.revision || '');
+  }
   params.set('scope', 'conversation');
 
   const reqEpoch = endpointSwitchEpoch;
@@ -2053,7 +2075,9 @@ export async function selectConversation(
     }
 
     if (payload.scope === 'conversation' && active) {
-      lastReceivedSteps = readDisplaySteps(payload) || lastReceivedSteps;
+      lastReceivedSteps = payload.stepsOmitted
+        ? null
+        : readDisplaySteps(payload) || lastReceivedSteps;
       recordConversationViewToCache(payload);
       const baseTelemetry = latestSt.telemetry;
       if (baseTelemetry) {

@@ -3538,5 +3538,105 @@ test('Remote incremental sync survives cold-start/rehydration and running/comple
   );
 });
 
+test('Slim overlay telemetry (includeSteps=0) omits recentSteps across root+subagents, expands SQLite LRU for >64-subagent trees, and enables remote incremental sync at 16+ raw steps', async () => {
+  // 1. includeSteps=0 omits recentSteps on root and every subagent while preserving all summary metrics
+  const h = backendHarness({ userStatus: { email: 'local@example.com' } });
+  const ep = h.registerRemoteEndpoint({
+    origin: 'https://127.0.0.1:43202',
+    csrfToken: '',
+    wsUrl: 'ws://127.0.0.1:9222/devtools/page/ssh-slim-inc',
+    hostLabel: 'slim-ssh-host',
+    stableHostKey: 'slim-ssh-host',
+  });
+  const cid = '77777777-7777-4777-8777-000000000001';
+  const baseMs = Date.parse('2026-12-03T11:00:00Z');
+  const makeStep = (idx) => ({
+    type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: {
+      createdAt: new Date(baseMs + idx * 1500).toISOString(),
+      completedAt: new Date(baseMs + idx * 1500 + 800).toISOString(),
+      generatorModel: 'gemini-4-carbon-high',
+      sourceTrajectoryStepInfo: { stepIndex: idx },
+      modelUsage: { model: 'gemini-4-carbon-high', inputTokens: '800', outputTokens: '90' },
+    },
+  });
+  // Only 18 raw steps (<64, >=16) to verify lowered remote incremental threshold for subagents
+  const steps18 = Array.from({ length: 18 }, (_, i) => makeStep(i));
+  const rpcCalls = [];
+  let summaryLastMod = new Date(baseMs + 20 * 1500).toISOString();
+
+  h.setRemoteWindowRpcInvoker(async (_ep, method, body) => {
+    rpcCalls.push({ method, body });
+    if (method === 'GetUserStatus') return { userStatus: { email: 'remote@example.com' } };
+    if (method === 'RetrieveUserQuotaSummary') return { response: { groups: [] } };
+    if (method === 'GetAllCascadeTrajectories') {
+      return {
+        trajectorySummaries: {
+          [cid]: {
+            stepCount: steps18.length,
+            createdTime: new Date(baseMs).toISOString(),
+            lastModifiedTime: summaryLastMod,
+            status: 'CASCADE_RUN_STATUS_RUNNING',
+          },
+        },
+      };
+    }
+    if (method === 'GetCascadeTrajectory') {
+      return {
+        numTotalSteps: steps18.length,
+        trajectory: { cascadeId: cid, steps: steps18, generatorMetadata: [] },
+      };
+    }
+    if (method === 'GetCascadeTrajectorySteps') {
+      return { steps: steps18.slice(Number(body?.stepOffset || 0)) };
+    }
+    if (method === 'GetCascadeTrajectoryGeneratorMetadata') {
+      return { generatorMetadata: [] };
+    }
+    return {};
+  });
+
+  // Collapsed overlay poll with includeSteps=0 omits recentSteps yet keeps stepCount/tokens/speed
+  const slimRes = await h.executeTelemetryAction(
+    { conversationId: cid, range: 'all', stepDetails: 'display', includeSteps: '0' },
+    { endpointId: ep.id }
+  );
+  const slimPayload = JSON.parse(slimRes.body);
+  assert.equal(slimPayload.stepsOmitted, true);
+  assert.equal(slimPayload.activeConversation.recentSteps, undefined);
+  assert.equal(slimPayload.activeConversation.stepCount, 18);
+  assert.ok(slimPayload.activeConversation.totalTokens > 0);
+  for (const ag of slimPayload.activeConversation.agents || []) {
+    assert.equal(ag.recentSteps, undefined, 'agent recentSteps must be omitted in slim mode');
+  }
+
+  // Next poll after appending 2 steps (18 -> 20 raw steps) must already use incremental GetCascadeTrajectorySteps!
+  steps18.push(makeStep(18), makeStep(19));
+  summaryLastMod = new Date(baseMs + 25 * 1500).toISOString();
+  rpcCalls.length = 0;
+
+  const fullRes = await h.executeTelemetryAction(
+    { conversationId: cid, range: 'all', stepDetails: 'display', stepRevision: '' },
+    { endpointId: ep.id }
+  );
+  const fullPayload = JSON.parse(fullRes.body);
+  assert.equal(fullPayload.stepsOmitted, undefined);
+  assert.equal(fullPayload.activeConversation.recentSteps.length, 20);
+  assert.equal(
+    rpcCalls.filter((c) => c.method === 'GetCascadeTrajectory').length,
+    0,
+    '18+ raw step remote session should switch to incremental GetCascadeTrajectorySteps without waiting for 64 steps'
+  );
+  assert.equal(rpcCalls.filter((c) => c.method === 'GetCascadeTrajectorySteps').length, 1);
+
+  // 2. Dynamic hot LRU capacity expands cleanly above 64 when active tree exceeds 64 sessions
+  const store = h.getEndpointCacheStore(ep.id);
+  assert.equal(store.getHotSessionLimit(), 64);
+  assert.equal(store.ensureHotSessionCapacity(86), 86);
+  assert.equal(store.getHotSessionLimit(), 86);
+  assert.equal(store.ensureHotSessionCapacity(500), 256, 'dynamic hot LRU stays capped at 256');
+});
+
 
 

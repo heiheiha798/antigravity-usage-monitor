@@ -5336,6 +5336,7 @@ export function createWindowBridgeController(options) {
             conversationId: targetConvId,
             range: 'today',
             stepDetails: 'display',
+            includeSteps: '0',
             stepRevision: '',
           },
           targetEndpointId
