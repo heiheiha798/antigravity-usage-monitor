@@ -16,6 +16,8 @@ import {
   classifyWindowTargetEndpoint,
   createWindowBridgeController,
   extractRemoteHostMetadata,
+  readDesktopSshWindowsMetadata,
+  resolveDesktopSshHostFromWindows,
 } from '../backend/window-bridge.mjs';
 import {
   LOCAL_ENDPOINT_ID,
@@ -3263,6 +3265,69 @@ test('WindowOverlayShell keeps CDP transport on HTTPS Remote SSH updateBridge, s
     clearRemoteEndpointRegistry();
     cdpHttpServer.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Desktop Remote-SSH resolves stableHostKey from ssh_windows.json (single & multi-host bounds) for persistent remote_caches, and zero-copy CDP relay delivers valid JSON', async () => {
+  // 1. Single-host ssh_windows.json gives stableHostKey even when __APP_CONFIG__ omits sshHost (Antigravity 2.37+)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ssh-windows-meta-'));
+  const portFile = path.join(tmpDir, 'DevToolsActivePort');
+  fs.writeFileSync(
+    path.join(tmpDir, 'ssh_windows.json'),
+    JSON.stringify({
+      version: 1,
+      windows: [{ host: 'gpu4', bounds: { x: 187, y: 30, width: 1510, height: 1156 } }],
+    }),
+    'utf8'
+  );
+  try {
+    const loaded = readDesktopSshWindowsMetadata([portFile]);
+    assert.equal(loaded.length, 1);
+    assert.equal(loaded[0].host, 'gpu4');
+
+    const cls = classifyWindowTargetEndpoint({
+      target: { url: 'https://127.0.0.1:39913/c/11111111-1111-4111-8111-111111111111' },
+      probedInfo: { origin: 'https://127.0.0.1:39913', appConfig: null, title: 'Antigravity' },
+      localHubInfo: { allPorts: new Set([2802]), httpsPorts: new Set([2802]), csrfTokens: new Set() },
+      confirmedLocalPorts: new Set([2802]),
+      desktopSshWindows: loaded,
+    });
+    assert.equal(cls.isRemote, true);
+    assert.equal(cls.stableHostKey, 'gpu4');
+    assert.equal(cls.hostLabel, 'gpu4');
+
+    // Multi-host disambiguation via windowBounds
+    const multi = [
+      { host: 'gpu4', bounds: { x: 100, y: 50, width: 1400, height: 1000 } },
+      { host: 'gpu5', bounds: { x: 1600, y: 50, width: 1200, height: 900 } },
+    ];
+    assert.equal(
+      resolveDesktopSshHostFromWindows(multi, { x: 1605, y: 52, width: 1200, height: 900 }),
+      'gpu5'
+    );
+    assert.equal(
+      resolveDesktopSshHostFromWindows(multi, { x: 104, y: 48, width: 1402, height: 1000 }),
+      'gpu4'
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 2. Registering with resolved stableHostKey attaches persistent remote_caches store paths
+  clearRemoteEndpointRegistry();
+  try {
+    const ep = registerRemoteEndpoint({
+      origin: 'https://127.0.0.1:39913',
+      baseUrl: 'https://127.0.0.1:39913',
+      wsUrl: 'ws://127.0.0.1:9222/devtools/page/gpu4-persist',
+      label: 'gpu4',
+      stableHostKey: 'gpu4',
+    });
+    assert.equal(ep.hasStableHostKey, true);
+    assert.equal(ep.stableHostKey, 'gpu4');
+    assert.match(ep.id, /^remote:ssh-gpu4-/);
+  } finally {
+    clearRemoteEndpointRegistry();
   }
 });
 

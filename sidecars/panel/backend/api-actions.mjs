@@ -243,7 +243,13 @@ function haveSameDisplaySteps(previous, current) {
     const before = previous[i];
     const after = current[i];
     for (const key of displayStepFields) {
-      if (before[key] !== after[key]) return false;
+      if (key === 'isReverted') {
+        if (Boolean(before[key]) !== Boolean(after[key])) return false;
+      } else if (key === 'anomalySig' || key === 'safetyReviewSig') {
+        if (String(before[key] || '') !== String(after[key] || '')) return false;
+      } else if (before[key] !== after[key]) {
+        return false;
+      }
     }
   }
   return true;

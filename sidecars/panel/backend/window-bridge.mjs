@@ -1353,12 +1353,94 @@ export function pickPrimaryIdeChatTarget(target) {
   return list.find((c) => c?.webSocketDebuggerUrl || c?.origin) || list[0];
 }
 
+export function resolveDesktopSshHostFromWindows(sshWindows, windowBounds = null) {
+  if (!Array.isArray(sshWindows) || sshWindows.length === 0) return '';
+  const validEntries = [];
+  const uniqueHosts = new Set();
+  for (const item of sshWindows) {
+    const host = String(item?.host || '').trim();
+    if (!host) continue;
+    validEntries.push({ host, bounds: item?.bounds && typeof item.bounds === 'object' ? item.bounds : null });
+    uniqueHosts.add(host.toLowerCase());
+  }
+  if (validEntries.length === 0) return '';
+  if (uniqueHosts.size === 1) {
+    return validEntries[0].host;
+  }
+  const wx = Number(windowBounds?.x);
+  const wy = Number(windowBounds?.y);
+  const ww = Number(windowBounds?.width);
+  const wh = Number(windowBounds?.height);
+  if (!Number.isFinite(ww) || !Number.isFinite(wh) || ww <= 0 || wh <= 0) {
+    return '';
+  }
+  let bestHost = '';
+  let bestDist = Infinity;
+  for (const entry of validEntries) {
+    const b = entry.bounds;
+    if (!b) continue;
+    const bx = Number(b.x);
+    const by = Number(b.y);
+    const bw = Number(b.width);
+    const bh = Number(b.height);
+    if (!Number.isFinite(bw) || !Number.isFinite(bh)) continue;
+    const dist =
+      (Number.isFinite(wx) && Number.isFinite(bx) ? Math.abs(wx - bx) : 0) +
+      (Number.isFinite(wy) && Number.isFinite(by) ? Math.abs(wy - by) : 0) +
+      Math.abs(ww - bw) +
+      Math.abs(wh - bh);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestHost = entry.host;
+    }
+  }
+  return bestDist <= 120 ? bestHost : '';
+}
+
+export function readDesktopSshWindowsMetadata(
+  portFileCandidates = [],
+  { existsFn = existsSync, readFileFn = readFileSync, statFn = statSync } = {}
+) {
+  const seenDirs = new Set();
+  const windows = [];
+  for (const rawPortFile of Array.isArray(portFileCandidates) ? portFileCandidates : []) {
+    const clean = String(rawPortFile || '').trim();
+    if (!clean) continue;
+    const dir = dirname(clean);
+    if (!dir || seenDirs.has(dir)) continue;
+    seenDirs.add(dir);
+    const sshWinPath = join(dir, 'ssh_windows.json');
+    try {
+      if (!existsFn(sshWinPath)) continue;
+      if (typeof statFn === 'function') {
+        const st = statFn(sshWinPath);
+        if (!st || !st.size || st.size > 256 * 1024) continue;
+      }
+      const parsed = JSON.parse(readFileFn(sshWinPath, 'utf8'));
+      if (Array.isArray(parsed?.windows)) {
+        for (const w of parsed.windows) {
+          if (w && typeof w === 'object' && String(w.host || '').trim()) {
+            windows.push({
+              host: String(w.host).trim(),
+              bounds: w.bounds && typeof w.bounds === 'object' ? w.bounds : null,
+            });
+          }
+        }
+      }
+    } catch {
+      // 忽略损坏或不可读的 ssh_windows.json
+    }
+  }
+  return windows;
+}
+
 export function classifyWindowTargetEndpoint({
   target,
   probedInfo = null,
   localHubInfo = null,
   confirmedLocalPorts = null,
   enableRemoteSsh = true,
+  desktopSshWindows = null,
 }) {
   if (!target) {
     return { isRemote: false, endpointId: LOCAL_ENDPOINT_ID, label: '', origin: '', csrfToken: '' };
@@ -1483,6 +1565,9 @@ export function classifyWindowTargetEndpoint({
   }
 
   // 2. 明确命中远端 / SSH 特征（显式 SSH/Remote 标记，或携带与本机不同的非空 CSRF 令牌）
+  const resolvedDesktopSshHost =
+    remoteMeta.stableHostKey ||
+    resolveDesktopSshHostFromWindows(desktopSshWindows, probedInfo?.windowBounds || null);
   const hasDifferentCsrf = Boolean(csrfToken && localCsrfTokens.size > 0 && !localCsrfTokens.has(csrfToken));
   if (remoteMeta.hasExplicitRemoteFlag || hasDifferentCsrf) {
     return {
@@ -1490,8 +1575,11 @@ export function classifyWindowTargetEndpoint({
       origin,
       originPort,
       csrfToken,
-      stableHostKey: remoteMeta.stableHostKey,
-      hostLabel: remoteMeta.hostLabel || (originPort > 0 ? `SSH:${originPort}` : 'SSH'),
+      stableHostKey: resolvedDesktopSshHost,
+      hostLabel:
+        remoteMeta.hostLabel ||
+        resolvedDesktopSshHost ||
+        (originPort > 0 ? `SSH:${originPort}` : 'SSH'),
     };
   }
 
@@ -1503,8 +1591,8 @@ export function classifyWindowTargetEndpoint({
       origin,
       originPort,
       csrfToken,
-      stableHostKey: remoteMeta.stableHostKey,
-      hostLabel: remoteMeta.hostLabel || `SSH:${originPort}`,
+      stableHostKey: resolvedDesktopSshHost,
+      hostLabel: remoteMeta.hostLabel || resolvedDesktopSshHost || `SSH:${originPort}`,
     };
   }
 
@@ -1795,6 +1883,8 @@ export function buildWindowRemoteRpcExpression(method, body = {}, timeoutMs = 50
           } else if (methodName === 'GetCascadeTrajectoryGeneratorMetadata' && Array.isArray(data.generatorMetadata)) {
             data = { ...data, generatorMetadata: slimGenMetaList(data.generatorMetadata, null) };
           }
+          // 释放原始大对象引用，避免在 JSON.stringify 期间同时持有未裁剪的百 MB 轨迹与投影副本
+          rawData = null;
         } catch {
           // 投影异常时回退原始对象
         }
@@ -1842,8 +1932,7 @@ export function buildWindowRemoteRpcExpression(method, body = {}, timeoutMs = 50
         const res = await window.fetch(origin + procedure, init);
         fetchStatus = Number(res?.status || 0);
         if (res?.ok) {
-          const data = await res.json();
-          return finalizeRemoteRpcData('fetch', fetchStatus, data);
+          return finalizeRemoteRpcData('fetch', fetchStatus, await res.json());
         }
         fetchErrMsg = (await res?.text?.().catch(() => '')) || ('HTTP ' + fetchStatus);
       } catch (err) {
@@ -2398,10 +2487,15 @@ export function createWindowBridgeController(options) {
           authoritativeEndpointId
         );
         const status = Number(out?.status || 200);
-        const parsedBody = out?.body ? JSON.parse(out.body) : {};
+        const rawBody = typeof out?.body === 'string' ? out.body.trim() : '';
         if (status >= 200 && status < 300) {
+          if (rawBody && (rawBody[0] === '{' || rawBody[0] === '[')) {
+            return { id: reqId, ok: true, status, __rawDataJson: rawBody };
+          }
+          const parsedBody = rawBody ? JSON.parse(rawBody) : {};
           return { id: reqId, ok: true, status, data: parsedBody };
         }
+        const parsedBody = rawBody ? JSON.parse(rawBody) : {};
         return {
           id: reqId,
           ok: false,
@@ -3109,8 +3203,25 @@ export function createWindowBridgeController(options) {
     }
   }
 
+  function serializeRpcResultsForCdp(rpcResults) {
+    if (!Array.isArray(rpcResults) || rpcResults.length === 0) return '[]';
+    const hasRaw = rpcResults.some((item) => item && typeof item.__rawDataJson === 'string');
+    if (!hasRaw) return JSON.stringify(rpcResults);
+    const items = [];
+    for (const item of rpcResults) {
+      if (item && typeof item.__rawDataJson === 'string') {
+        items.push(
+          `{"id":${JSON.stringify(String(item.id || ''))},"ok":true,"status":${Number(item.status || 200)},"data":${item.__rawDataJson}}`
+        );
+      } else {
+        items.push(JSON.stringify(item));
+      }
+    }
+    return `[${items.join(',')}]`;
+  }
+
   async function deliverRpcResultsToTarget(wsUrl, rpcResults) {
-    const payloadJson = JSON.stringify(rpcResults);
+    const payloadJson = serializeRpcResultsForCdp(rpcResults);
     if (payloadJson.length <= CDP_CHUNK_THRESHOLD) {
       const deliverExpr = `${windowOverlayRef}?.[${overlayMethods.deliverRpc}]?.(${payloadJson})`;
       await evaluateOnTarget(wsUrl, deliverExpr);
@@ -3837,6 +3948,12 @@ export function createWindowBridgeController(options) {
           csrfToken: String(cfg?.csrfToken || '').trim(),
           observedCsrfToken: observedCsrf,
           hostTheme: ${includeThemeProbe ? hostThemeProbeExpr : 'null'},
+          windowBounds: typeof window !== 'undefined' ? {
+            x: Number(window.screenX),
+            y: Number(window.screenY),
+            width: Number(window.outerWidth),
+            height: Number(window.outerHeight),
+          } : null,
           appConfig: cfg ? {
             isRemoteControl: cfg.isRemoteControl === true,
             isRemote: cfg.isRemote === true,
@@ -4020,6 +4137,9 @@ export function createWindowBridgeController(options) {
     }
 
     // 两趟分类：第一趟确认明确归属本机的 Desktop 窗口端口，第二趟据此精准识别 SSH 远端窗口与 IDE Remote-SSH 窗口
+    const desktopSshWindows = desktopTargets.length > 0
+      ? readDesktopSshWindowsMetadata(antigravityPortFiles)
+      : [];
     const confirmedLocalPorts = new Set();
     for (const target of desktopTargets) {
       const probedInfo = probedByWsUrl.get(String(target.webSocketDebuggerUrl || '')) || null;
@@ -4029,6 +4149,7 @@ export function createWindowBridgeController(options) {
         localHubInfo,
         confirmedLocalPorts: null,
         enableRemoteSsh: remoteSshEnabled,
+        desktopSshWindows,
       });
       if (
         !firstPass.isRemote &&
@@ -4053,6 +4174,7 @@ export function createWindowBridgeController(options) {
         localHubInfo,
         confirmedLocalPorts,
         enableRemoteSsh: remoteSshEnabled,
+        desktopSshWindows,
       });
       const disabledSshRemote =
         !remoteSshEnabled &&
