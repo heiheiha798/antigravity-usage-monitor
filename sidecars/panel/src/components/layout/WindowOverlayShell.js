@@ -2162,6 +2162,10 @@ export function mountWindowOverlay() {
     bundleVersion,
     [WINDOW_OVERLAY_METHODS.ensureAlive]() {
       if (disposed) return false;
+      const dock = resolveRuntimeDockTarget();
+      if (isDockPlacementSynced(dock)) {
+        return true;
+      }
       return ensureCapsuleDocked();
     },
     [WINDOW_OVERLAY_METHODS.syncHostRoute]() {
@@ -2203,7 +2207,12 @@ export function mountWindowOverlay() {
         Boolean(cur.forceTopbarMode) !== prevForceTopbar ||
         Boolean(cur.isVsCodeHost) !== prevIsVsCodeHost;
       if (portChanged || endpointChanged) {
-        cur.transportMode = 'http';
+        const keepCdpTransport = Boolean(
+          cur.isRemoteEndpoint &&
+            typeof window !== 'undefined' &&
+            window.location?.protocol === 'https:'
+        );
+        cur.transportMode = keepCdpTransport ? 'cdp' : 'http';
       }
       if (endpointChanged) {
         if (Array.isArray(cur.rpcQueue)) {

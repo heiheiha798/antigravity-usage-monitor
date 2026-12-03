@@ -2073,6 +2073,11 @@ export function createWindowBridgeController(options) {
   let hadRouteWatchers = false;
   let activeIdeSshHostKeys = new Set();
   let cdpFallbackActive = false;
+  let anyCdpTargetVisible = false;
+  let lastCdpRpcActivityMs = 0;
+  const targetInjectBackoffMap = new Map();
+  const INJECT_BACKOFF_STEPS_MS = [5000, 15000, 30000, 60000];
+  const CDP_FAST_BURST_MS = 5000;
   let lastLauncherProvisionAtMs = 0;
   let lastVsCodeLauncherProvisionAtMs = 0;
   let vsCodeLauncherProvisioned = false;
@@ -2877,16 +2882,29 @@ export function createWindowBridgeController(options) {
     try {
       ws = new WS(wsUrl);
       const evalResult = await new Promise((resolve, reject) => {
+        let settled = false;
+        const finish = (ok, val) => {
+          if (settled) return;
+          settled = true;
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (ok) resolve(val);
+          else reject(val);
+        };
+
         timer = setTimeout(() => {
-          reject(new Error('CDP Runtime.evaluate timeout'));
+          finish(false, new Error('CDP Runtime.evaluate timeout'));
         }, effectiveTimeoutMs);
 
         if (signal && typeof signal.addEventListener === 'function') {
-          onAbort = () => reject(new Error('CDP Runtime.evaluate aborted'));
+          onAbort = () => finish(false, new Error('CDP Runtime.evaluate aborted'));
           signal.addEventListener('abort', onAbort, { once: true });
         }
 
         const onOpen = () => {
+          if (settled) return;
           try {
             ws.send(
               JSON.stringify({
@@ -2900,16 +2918,17 @@ export function createWindowBridgeController(options) {
               })
             );
           } catch (err) {
-            reject(err);
+            finish(false, err);
           }
         };
 
         const onMessage = (ev) => {
+          if (settled) return;
           try {
             const raw = typeof ev?.data === 'string' ? ev.data : String(ev?.data || '');
             const msg = JSON.parse(raw);
             if (msg && msg.id === 1) {
-              resolve(msg);
+              finish(true, msg);
             }
           } catch {
             // 忽略无关事件帧
@@ -2917,12 +2936,17 @@ export function createWindowBridgeController(options) {
         };
 
         const onError = (err) => {
-          reject(err instanceof Error ? err : new Error('CDP WebSocket error'));
+          finish(false, err instanceof Error ? err : new Error('CDP WebSocket error'));
+        };
+
+        const onClose = () => {
+          finish(false, new Error('CDP WebSocket closed'));
         };
 
         ws.addEventListener('open', onOpen, { once: true });
         ws.addEventListener('message', onMessage);
         ws.addEventListener('error', onError, { once: true });
+        ws.addEventListener('close', onClose, { once: true });
       });
       return evalResult;
     } finally {
@@ -3031,6 +3055,57 @@ export function createWindowBridgeController(options) {
           // 忽略关闭异常
         }
       }
+    }
+  }
+
+  async function evaluateScriptOnTarget(wsUrl, script, timeoutMs = 10000) {
+    const safeTimeoutMs = Math.max(cdpTimeoutMs, Number(timeoutMs) || 10000);
+    if (typeof script !== 'string' || script.length <= CDP_CHUNK_THRESHOLD) {
+      return evaluateOnTarget(wsUrl, script, safeTimeoutMs);
+    }
+    const injectId = `umi_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const idJson = JSON.stringify(injectId);
+    const exprs = [
+      `(() => { window.__agUmInjectBuf = window.__agUmInjectBuf || Object.create(null); window.__agUmInjectBuf[${idJson}] = []; return true; })()`,
+    ];
+    for (let off = 0; off < script.length; off += CDP_CHUNK_SIZE) {
+      const slice = script.slice(off, off + CDP_CHUNK_SIZE);
+      exprs.push(
+        `(() => { window.__agUmInjectBuf?.[${idJson}]?.push(${JSON.stringify(slice)}); return true; })()`
+      );
+    }
+    exprs.push(
+      `(() => {
+        const parts = window.__agUmInjectBuf?.[${idJson}];
+        if (window.__agUmInjectBuf) {
+          delete window.__agUmInjectBuf[${idJson}];
+          if (Object.keys(window.__agUmInjectBuf).length === 0) delete window.__agUmInjectBuf;
+        }
+        if (!Array.isArray(parts)) return { alive: false, dockKind: '', visible: false };
+        const code = parts.join('');
+        return (0, eval)(code);
+      })()`
+    );
+    const chunkTimeoutMs = Math.max(safeTimeoutMs, Math.min(30000, 10000 + exprs.length * 600));
+    try {
+      const resList = await evaluateSequentialOnTarget(wsUrl, exprs, chunkTimeoutMs);
+      const lastRes = resList[resList.length - 1] || null;
+      const excText = String(
+        lastRes?.result?.exceptionDetails?.exception?.description ||
+          lastRes?.result?.exceptionDetails?.text ||
+          ''
+      );
+      if (lastRes?.result?.exceptionDetails && /EvalError|unsafe-eval|Content Security Policy/i.test(excText)) {
+        return evaluateOnTarget(wsUrl, script, safeTimeoutMs);
+      }
+      return lastRes;
+    } catch (err) {
+      await evaluateOnTarget(
+        wsUrl,
+        `(() => { if (window.__agUmInjectBuf) delete window.__agUmInjectBuf[${idJson}]; })()`,
+        1500
+      ).catch(() => {});
+      throw err;
     }
   }
 
@@ -3748,7 +3823,7 @@ export function createWindowBridgeController(options) {
       return { ok: true, enabled: false, removed: 0 };
     }
 
-    const classifyExpr = `(() => {
+    const buildDesktopClassifyExpr = (includeThemeProbe = true) => `(() => {
       try {
         const cfg = typeof window !== 'undefined' && window.__APP_CONFIG__ && typeof window.__APP_CONFIG__ === 'object'
           ? window.__APP_CONFIG__
@@ -3761,7 +3836,7 @@ export function createWindowBridgeController(options) {
           title: String((typeof document !== 'undefined' && document?.title) || '').trim(),
           csrfToken: String(cfg?.csrfToken || '').trim(),
           observedCsrfToken: observedCsrf,
-          hostTheme: ${hostThemeProbeExpr},
+          hostTheme: ${includeThemeProbe ? hostThemeProbeExpr : 'null'},
           appConfig: cfg ? {
             isRemoteControl: cfg.isRemoteControl === true,
             isRemote: cfg.isRemote === true,
@@ -3781,6 +3856,8 @@ export function createWindowBridgeController(options) {
         return { origin: '', title: '', csrfToken: '', observedCsrfToken: '', hostTheme: null, appConfig: null };
       }
     })()`;
+    const classifyExpr = buildDesktopClassifyExpr(true);
+    const classifyRemoteExpr = buildDesktopClassifyExpr(false);
 
     const ideClassifyExpr = `(() => {
       try {
@@ -3867,12 +3944,26 @@ export function createWindowBridgeController(options) {
         }
         const cacheKey = `${wsUrl}::${targetOriginKey}`;
         const cached = targetClassifyCache.get(cacheKey);
-        if (cached && nowClassifyMs - cached.ts < 6000) {
+        const cachedIsKnownRemote = Boolean(
+          cached?.info?.appConfig?.isRemoteControl ||
+            cached?.info?.appConfig?.isRemote ||
+            cached?.info?.appConfig?.isSsh ||
+            cached?.info?.appConfig?.sshHost ||
+            cached?.info?.appConfig?.remoteHost ||
+            (cached?.info?.origin &&
+              !localHubInfo?.allPorts?.has(
+                Number(LOOPBACK_HUB_ORIGIN_RE.exec(cached.info.origin)?.[1] || 0)
+              ))
+        );
+        const classifyCacheTtlMs =
+          cached?.info?.origin && cachedIsKnownRemote ? 20_000 : cached?.info?.origin ? 12_000 : 6000;
+        if (cached && nowClassifyMs - cached.ts < classifyCacheTtlMs) {
           probedByWsUrl.set(wsUrl, cached.info);
           return;
         }
         try {
-          const res = await evaluateOnTarget(wsUrl, classifyExpr, 1800);
+          const exprToUse = cachedIsKnownRemote ? classifyRemoteExpr : classifyExpr;
+          const res = await evaluateOnTarget(wsUrl, exprToUse, 1800);
           const info = res?.result?.result?.value;
           if (info && typeof info === 'object') {
             probedByWsUrl.set(wsUrl, info);
@@ -4949,6 +5040,30 @@ export function createWindowBridgeController(options) {
     let aliveCount = 0;
     let relayedRpcCount = 0;
     let sawCdpTransport = false;
+    let sawVisibleCdpTransport = false;
+
+    function recordTargetInjectFailure(wsUrl, scopeKey = '') {
+      if (!wsUrl) return;
+      const key = scopeKey ? `${wsUrl}::${scopeKey}` : wsUrl;
+      const prev = targetInjectBackoffMap.get(key);
+      const failures = Math.min(10, Number(prev?.failures || 0) + 1);
+      const stepIdx = Math.min(failures - 1, INJECT_BACKOFF_STEPS_MS.length - 1);
+      const waitMs = INJECT_BACKOFF_STEPS_MS[stepIdx];
+      targetInjectBackoffMap.set(key, {
+        wsUrl,
+        failures,
+        nextRetryAtMs: Date.now() + waitMs,
+      });
+    }
+
+    function clearTargetInjectBackoff(wsUrl) {
+      if (!wsUrl || targetInjectBackoffMap.size === 0) return;
+      for (const [k, rec] of Array.from(targetInjectBackoffMap.entries())) {
+        if (k === wsUrl || rec?.wsUrl === wsUrl) {
+          targetInjectBackoffMap.delete(k);
+        }
+      }
+    }
 
     async function syncSingleTarget(
       targetObj,
@@ -4971,12 +5086,22 @@ export function createWindowBridgeController(options) {
       const targetMountMode = effectiveMountMode || mountMode;
       const targetIsVsCodeHost = Boolean(targetObj.isVsCodeHost);
       const targetForceTopbarMode = Boolean(targetObj.forceTopbarMode);
+      const targetForceCdpTransport = Boolean(
+        targetIsRemote && /^https:/i.test(String(targetObj.url || '').trim())
+      );
+      const injectBackoffScope = `${targetEndpointId}::${targetMountMode}`;
+      const injectBackoffKey = `${wsUrl}::${injectBackoffScope}`;
 
       if (!forceReinject) {
         const probeRes = await evaluateOnTarget(wsUrl, probeExpr);
+        if (probeRes?.error || probeRes?.result?.exceptionDetails) {
+          recordTargetInjectFailure(wsUrl, injectBackoffScope);
+          return { alive: false, dockKind: '', visible: false };
+        }
         const snap = probeRes?.result?.result?.value;
         probedRouteId = sanitizeRouteCascadeId(snap?.routeCascadeId);
         if (snap && snap.alive === true) {
+          clearTargetInjectBackoff(wsUrl);
           const snapVerNum = Number(snap.bundleVersion) || 0;
           const curVerNum = Number(bundleVersion) || 0;
           if (snapVerNum > 0 && curVerNum > 0 && snapVerNum > curVerNum) {
@@ -5042,9 +5167,15 @@ export function createWindowBridgeController(options) {
             }
             if (snap.transportMode === 'cdp') {
               sawCdpTransport = true;
+              if (snap.visible !== false) {
+                sawVisibleCdpTransport = true;
+              }
             }
             if (Array.isArray(snap.rpcBatch) && snap.rpcBatch.length > 0) {
               sawCdpTransport = true;
+              if (snap.visible !== false) {
+                sawVisibleCdpTransport = true;
+              }
               const rpcResults = await executeRpcBatch(snap.rpcBatch, targetEndpointId);
               relayedRpcCount += rpcResults.length;
               await deliverRpcResultsToTarget(wsUrl, rpcResults);
@@ -5056,6 +5187,12 @@ export function createWindowBridgeController(options) {
             };
           }
         }
+        const backoff = targetInjectBackoffMap.get(injectBackoffKey);
+        if (backoff && Date.now() < backoff.nextRetryAtMs) {
+          return { alive: false, dockKind: '', visible: false };
+        }
+      } else {
+        clearTargetInjectBackoff(wsUrl);
       }
 
       if (!cachedAssets) {
@@ -5096,6 +5233,7 @@ export function createWindowBridgeController(options) {
         mountMode: targetMountMode,
         isVsCodeHost: targetIsVsCodeHost,
         forceTopbarMode: targetForceTopbarMode,
+        ...(targetForceCdpTransport ? { transportMode: 'cdp' } : {}),
         [WINDOW_BRIDGE_ENDPOINT_KEY]: targetEndpointId,
         isRemoteEndpoint: targetIsRemote,
         endpointLabel: targetEndpointLabel,
@@ -5120,14 +5258,27 @@ export function createWindowBridgeController(options) {
         return { alive, dockKind: String(ov?.[${overlayMethods.getDockKind}]?.() || ''), visible };
       })();`;
 
-      const evalRes = await evaluateOnTarget(wsUrl, injectionScript);
+      let evalRes;
+      try {
+        evalRes = await evaluateScriptOnTarget(wsUrl, injectionScript, Math.max(cdpTimeoutMs, 10000));
+      } catch (err) {
+        recordTargetInjectFailure(wsUrl, injectBackoffScope);
+        throw err;
+      }
       const evalVal = evalRes?.result?.result?.value;
       const isInjectedAlive =
         Boolean(evalRes && !evalRes.error && !evalRes.result?.exceptionDetails) &&
         (evalVal === true || evalVal?.alive === true);
       if (isInjectedAlive) {
+        clearTargetInjectBackoff(wsUrl);
         injected += 1;
         aliveCount += 1;
+        if (targetForceCdpTransport) {
+          sawCdpTransport = true;
+          if (!(typeof evalVal === 'object' && evalVal && evalVal.visible === false)) {
+            sawVisibleCdpTransport = true;
+          }
+        }
         if (isIdeChatFrame) {
           injectedChatFrameWsUrls.add(wsUrl);
         } else {
@@ -5139,6 +5290,7 @@ export function createWindowBridgeController(options) {
           visible: typeof evalVal === 'object' && evalVal ? evalVal.visible !== false : true,
         };
       }
+      recordTargetInjectFailure(wsUrl, injectBackoffScope);
       return { alive: false, dockKind: '', visible: false };
     }
 
@@ -5263,7 +5415,21 @@ export function createWindowBridgeController(options) {
 
     pruneStaleRemoteEndpoints(activeRemoteWsUrls);
     ideSshCoordinator.pruneInactiveHosts(activeIdeSshHostKeys);
+    if (targetInjectBackoffMap.size > 0) {
+      const liveWsSet = new Set([
+        ...targets.map((t) => String(t?.webSocketDebuggerUrl || '').trim()).filter(Boolean),
+        ...collectAllChatDebuggerUrls(targets),
+      ]);
+      for (const [k, rec] of Array.from(targetInjectBackoffMap.entries())) {
+        const wsKey = rec?.wsUrl || k;
+        if (!liveWsSet.has(wsKey)) targetInjectBackoffMap.delete(k);
+      }
+    }
     cdpFallbackActive = sawCdpTransport;
+    anyCdpTargetVisible = sawVisibleCdpTransport;
+    if (relayedRpcCount > 0 || (injected > 0 && sawCdpTransport)) {
+      lastCdpRpcActivityMs = Date.now();
+    }
     if (aliveCount > 0) {
       consecutiveActiveCdpMisses = 0;
     }
@@ -5364,10 +5530,19 @@ export function createWindowBridgeController(options) {
     return syncInFlight;
   }
 
+  function computeNextPollDelayMs(nowMs = Date.now()) {
+    if (!cdpFallbackActive) return pollIntervalMs;
+    if (!anyCdpTargetVisible) return pollIntervalMs;
+    if (lastCdpRpcActivityMs > 0 && nowMs - lastCdpRpcActivityMs < CDP_FAST_BURST_MS) {
+      return fastPollIntervalMs;
+    }
+    return Math.min(pollIntervalMs, Math.max(fastPollIntervalMs, 1500));
+  }
+
   function scheduleNextPoll() {
     if (stopped || stopping) return;
     if (pollTimer) clearTimeout(pollTimer);
-    const delayMs = cdpFallbackActive ? fastPollIntervalMs : pollIntervalMs;
+    const delayMs = computeNextPollDelayMs();
     pollTimer = setTimeout(() => {
       pollTimer = null;
       syncAllWindows()
@@ -5517,6 +5692,10 @@ export function createWindowBridgeController(options) {
       appliedHostI18nWsUrls.clear();
       hadRouteWatchers = false;
       activeIdeSshHostKeys = new Set();
+      cdpFallbackActive = false;
+      anyCdpTargetVisible = false;
+      lastCdpRpcActivityMs = 0;
+      targetInjectBackoffMap.clear();
       hadContextWindows = false;
       hadHostI18n = false;
       lastHostI18nAppliedCount = 0;

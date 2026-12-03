@@ -20415,7 +20415,14 @@ return execHttpOnce(latestBridge);
 const runRequest = async()=>{
 const sidecar = typeof window !== 'undefined' ? window.sidecar : null;
 const bridge = !sidecar?.fetch ? getWindowBridgeConfig(): null;
-if(bridge && bridge.transportMode === 'cdp'){
+const mustUseCdp = Boolean(
+bridge &&
+(bridge.transportMode === 'cdp' ||
+(bridge.isRemoteEndpoint &&
+typeof window !== 'undefined' &&
+window.location?.protocol === 'https:'))
+);
+if(mustUseCdp){
 return fallbackViaCdpWithRecovery(bridge);
 }
 try{
@@ -60203,6 +60210,10 @@ const handle ={
 bundleVersion,
 [WINDOW_OVERLAY_METHODS.ensureAlive](){
 if(disposed)return false;
+const dock = resolveRuntimeDockTarget();
+if(isDockPlacementSynced(dock)){
+return true;
+}
 return ensureCapsuleDocked();
 },
 [WINDOW_OVERLAY_METHODS.syncHostRoute](){
@@ -60244,7 +60255,12 @@ const hostFlagsChanged =
 Boolean(cur.forceTopbarMode)!== prevForceTopbar ||
 Boolean(cur.isVsCodeHost)!== prevIsVsCodeHost;
 if(portChanged || endpointChanged){
-cur.transportMode = 'http';
+const keepCdpTransport = Boolean(
+cur.isRemoteEndpoint &&
+typeof window !== 'undefined' &&
+window.location?.protocol === 'https:'
+);
+cur.transportMode = keepCdpTransport ? 'cdp' : 'http';
 }
 if(endpointChanged){
 if(Array.isArray(cur.rpcQueue)){

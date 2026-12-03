@@ -249,7 +249,14 @@ export async function callSidecarApi(path, { method = 'GET', body, abortKey = ''
   const runRequest = async () => {
     const sidecar = typeof window !== 'undefined' ? window.sidecar : null;
     const bridge = !sidecar?.fetch ? getWindowBridgeConfig() : null;
-    if (bridge && bridge.transportMode === 'cdp') {
+    const mustUseCdp = Boolean(
+      bridge &&
+        (bridge.transportMode === 'cdp' ||
+          (bridge.isRemoteEndpoint &&
+            typeof window !== 'undefined' &&
+            window.location?.protocol === 'https:'))
+    );
+    if (mustUseCdp) {
       return fallbackViaCdpWithRecovery(bridge);
     }
 

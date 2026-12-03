@@ -22,6 +22,7 @@ import {
   WINDOW_BRIDGE_ENDPOINT_HEADER,
   WINDOW_BRIDGE_ENDPOINT_KEY,
   WINDOW_BRIDGE_KEY,
+  WINDOW_OVERLAY_KEY,
 } from '../shared/window-bridge-protocol.mjs';
 import { backendHarness } from './backend-harness.mjs';
 
@@ -2781,6 +2782,488 @@ test('in-window GetCascadeTrajectory projection, >1MB chunked CDP transport, and
   assert.equal(rpcCalls.filter((c) => c.method === 'GetCascadeTrajectory').length, 0, 'incremental poll skips full GetCascadeTrajectory');
   const incCall = rpcCalls.find((c) => c.method === 'GetCascadeTrajectorySteps');
   assert.ok(incCall && incCall.body.stepOffset >= 65, 'incremental poll requests only tail via stepOffset');
+});
+
+test('HTTPS Remote SSH starts in CDP mode without blocked HTTP fetch, chunks >1MB injection scripts with CSP fallback, backs off failed targets, and fails fast on WS close', async () => {
+  const { callSidecarApi } = await import('../src/core/httpClient.js');
+
+  // 1. httpClient must skip doomed http://127.0.0.1:<port> fetch on HTTPS Remote SSH windows
+  const prevWindow = globalThis.window;
+  let httpFetchCalls = 0;
+  const sshHttpsBridge = {
+    port: 12742,
+    token: 'tok-ssh-https',
+    [WINDOW_BRIDGE_ENDPOINT_KEY]: 'remote:ssh-gpu4-deadbeef',
+    isRemoteEndpoint: true,
+    // Even if transportMode is unset or 'http', HTTPS + isRemoteEndpoint must go straight to CDP
+    transportMode: 'http',
+    rpcQueue: [],
+    rpcPending: new Map(),
+  };
+  globalThis.window = {
+    location: { protocol: 'https:', origin: 'https://127.0.0.1:39913' },
+    [WINDOW_BRIDGE_KEY]: sshHttpsBridge,
+    fetch: async () => {
+      httpFetchCalls += 1;
+      throw new TypeError('Blocked by SSH sandbox');
+    },
+  };
+  try {
+    const reqPromise = callSidecarApi('/api/telemetry?range=today', {
+      abortKey: 'test-https-ssh-direct-cdp',
+      cdpTimeoutMs: 500,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(httpFetchCalls, 0, 'Must never send blocked http://127.0.0.1 request from HTTPS Remote SSH window');
+    assert.equal(sshHttpsBridge.transportMode, 'cdp');
+    assert.equal(sshHttpsBridge.rpcQueue.length, 1);
+    const queued = sshHttpsBridge.rpcQueue.shift();
+    sshHttpsBridge.rpcPending.get(queued.id)?.resolve?.({ ok: true, via: 'cdp' });
+    const out = await reqPromise;
+    assert.equal(out.via, 'cdp');
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+
+  // 2. Chunked >1MB injection, CSP eval fallback, per-target backoff, and WS close fail-fast
+  clearRemoteEndpointRegistry();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ssh-chunk-inject-'));
+  const portFile = path.join(tmpDir, 'DevToolsActivePort');
+
+  const sshWinObj = {
+    location: new URL('https://127.0.0.1:39913/c/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'),
+    __APP_CONFIG__: { isRemoteControl: true, sshHost: 'gpu4' },
+    URL,
+    setTimeout,
+    clearTimeout,
+  };
+  sshWinObj.window = sshWinObj;
+  sshWinObj.globalThis = sshWinObj;
+
+  const badWinObj = {
+    location: new URL('https://127.0.0.1:39914/c/cccccccc-cccc-4ccc-8ccc-cccccccccccc'),
+    __APP_CONFIG__: { isRemoteControl: true, sshHost: 'gpu4-broken' },
+    URL,
+    setTimeout,
+    clearTimeout,
+  };
+  badWinObj.window = badWinObj;
+  badWinObj.globalThis = badWinObj;
+
+  const windowContexts = new Map([
+    ['win-ssh-big', vm.createContext(sshWinObj)],
+    ['win-ssh-bad', vm.createContext(badWinObj)],
+  ]);
+
+  let simulateCspBlockEval = false;
+  let forceCloseBadWs = false;
+  const evalHistory = [];
+
+  class MockChunkInjectWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.targetId = url.split('/').pop();
+      this.listeners = new Map();
+      queueMicrotask(() => {
+        if (this.targetId === 'win-ssh-bad' && forceCloseBadWs) {
+          this._emit('close', {});
+          return;
+        }
+        this._emit('open', {});
+      });
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      if (msg.method !== 'Runtime.evaluate') return;
+      const expr = String(msg.params.expression || '');
+      evalHistory.push({ targetId: this.targetId, len: expr.length, isChunkBuf: expr.includes('__agUmInjectBuf') });
+      if (this.targetId === 'win-ssh-big' && simulateCspBlockEval && expr.includes('(0, eval)(code)')) {
+        queueMicrotask(() =>
+          this._emit('message', {
+            data: JSON.stringify({
+              id: msg.id,
+              result: {
+                exceptionDetails: {
+                  text: 'Uncaught EvalError: Refused to evaluate a string as JavaScript because unsafe-eval is not allowed by Content Security Policy',
+                },
+              },
+            }),
+          })
+        );
+        return;
+      }
+      if (this.targetId === 'win-ssh-bad' && (expr.includes('__agUmInjectBuf') || expr.length > 500_000)) {
+        // Simulate failed/blank mount where ensureAlive returns false
+        queueMicrotask(() =>
+          this._emit('message', {
+            data: JSON.stringify({
+              id: msg.id,
+              result: { result: { value: { alive: false, dockKind: '', visible: false } } },
+            }),
+          })
+        );
+        return;
+      }
+      const ctx = windowContexts.get(this.targetId);
+      const value = vm.runInContext(expr, ctx);
+      Promise.resolve(value).then((result) =>
+        this._emit('message', {
+          data: JSON.stringify({ id: msg.id, result: { result: { value: result } } }),
+        })
+      );
+    }
+    close() {}
+    _emit(type, ev) {
+      for (const fn of this.listeners.get(type) || []) fn(ev);
+    }
+  }
+
+  const cdpHttpServer = http.createServer((req, res) => {
+    if (req.url === '/json/version') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ webSocketDebuggerUrl: 'ws://127.0.0.1/devtools/browser/mock' }));
+      return;
+    }
+    if (req.url === '/json/list') {
+      const cdpPort = cdpHttpServer.address().port;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify([
+          {
+            id: 'win-ssh-big',
+            type: 'page',
+            url: 'https://127.0.0.1:39913/c/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+            webSocketDebuggerUrl: `ws://127.0.0.1:${cdpPort}/devtools/page/win-ssh-big`,
+          },
+          {
+            id: 'win-ssh-bad',
+            type: 'page',
+            url: 'https://127.0.0.1:39914/c/cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+            webSocketDebuggerUrl: `ws://127.0.0.1:${cdpPort}/devtools/page/win-ssh-bad`,
+          },
+        ])
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => cdpHttpServer.listen(0, '127.0.0.1', resolve));
+  fs.writeFileSync(portFile, `${cdpHttpServer.address().port}\n/devtools/browser/mock`, 'utf8');
+
+  // >1.1MB mock bundle to trigger chunked injection path
+  const bigMockAppJs = `(() => {
+    const pad = ${JSON.stringify('x'.repeat(1_150_000))};
+    void pad;
+    const br = window.__AGUsageMonitorBridge;
+    window.__AGUsageMonitorOverlay = {
+      bundleVersion: br.bundleVersion,
+      ensureAlive: () => true,
+      getDockKind: () => 'flow',
+      getMountMode: () => br.mountMode,
+      updateBridge: (next) => Object.assign(window.__AGUsageMonitorBridge, next),
+      dispose: () => {},
+    };
+  })();`;
+
+  const controller = createWindowBridgeController({
+    handleApiRequest: async (_p, _m, _d, ctx) => ({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ endpoint: { id: ctx?.endpointId || LOCAL_ENDPOINT_ID } }),
+    }),
+    readAssetFn: async (rel) => (rel === 'styles.css' ? ':host{}' : bigMockAppJs),
+    getSettingsFn: () => ({ enableWindowOverlay: true, windowMountMode: 'dual' }),
+    getBundleVersionFn: () => 'v-chunk-1',
+    env: { ANTIGRAVITY_DEVTOOLS_PORT_FILE: portFile },
+    cdpTimeoutMs: 5000,
+    WebSocketImpl: MockChunkInjectWebSocket,
+    getLocalHubPortsFn: () => ({
+      allPorts: new Set([61000]),
+      httpPorts: new Set([61000]),
+      httpsPorts: new Set(),
+      csrfTokens: new Set(),
+    }),
+  });
+
+  try {
+    // Pass 1: win-ssh-big injects via chunks and gets transportMode='cdp'; win-ssh-bad fails & enters backoff
+    const sync1 = await controller.syncAllWindows();
+    assert.equal(sync1.ok, true);
+    assert.equal(sync1.injected, 1);
+    assert.equal(sshWinObj[WINDOW_BRIDGE_KEY].transportMode, 'cdp', 'HTTPS Remote SSH initializes directly in cdp mode');
+    assert.equal(sshWinObj.__agUmInjectBuf, undefined, 'Inject chunk buffer cleaned up after eval');
+    assert.ok(
+      evalHistory.some((e) => e.targetId === 'win-ssh-big' && e.isChunkBuf),
+      '>1MB injectionScript uses chunked __agUmInjectBuf transport'
+    );
+
+    // Pass 2 (immediate next tick): win-ssh-bad must be skipped due to backoff (ZERO >1MB re-injections!)
+    const beforeCount = evalHistory.filter((e) => e.targetId === 'win-ssh-bad' && e.isChunkBuf).length;
+    await controller.syncAllWindows();
+    const afterCount = evalHistory.filter((e) => e.targetId === 'win-ssh-bad' && e.isChunkBuf).length;
+    assert.equal(afterCount, beforeCount, 'Failed target stays in backoff cooldown instead of re-injecting every tick');
+
+    // Pass 3: forceReinject with simulated CSP blocking eval -> falls back to direct Runtime.evaluate
+    simulateCspBlockEval = true;
+    evalHistory.length = 0;
+    const syncCsp = await controller.syncAllWindows({ forceReinject: true });
+    assert.equal(syncCsp.ok, true);
+    assert.equal(syncCsp.injected, 1);
+    assert.ok(
+      evalHistory.some((e) => e.targetId === 'win-ssh-big' && !e.isChunkBuf && e.len > 1_000_000),
+      'CSP EvalError triggers transparent fallback to direct Runtime.evaluate'
+    );
+
+    // Pass 4: evaluateOnTarget fails fast on clean WebSocket close (far below 5000ms cdpTimeoutMs)
+    forceCloseBadWs = true;
+    const t0 = Date.now();
+    await controller.syncAllWindows();
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 1500, `Expected fast fail on WS close, took ${elapsed}ms`);
+  } finally {
+    await controller.stop();
+    clearRemoteEndpointRegistry();
+    cdpHttpServer.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('WindowOverlayShell keeps CDP transport on HTTPS Remote SSH updateBridge, skips layout reflow on synced ensureAlive, and bridge slows polling when CDP targets are hidden', async () => {
+  // 1. Verify compiled WindowOverlayShell updateBridge preserves 'cdp' on HTTPS Remote SSH
+  //    and ensureAlive() avoids forced layout reflow when dock placement is already synced
+  const { createMockDom } = await import('./mock-dom.mjs');
+  const appJs = fs.readFileSync(new URL('../app.js', import.meta.url), 'utf8');
+  const { document } = createMockDom();
+  const titlebar = document.createElement('div');
+  titlebar.className = 'flex items-center @container/titlebar';
+  const rightSlot = document.createElement('div');
+  rightSlot.className = 'flex items-center gap-1';
+  titlebar.appendChild(rightSlot);
+  document.body.appendChild(titlebar);
+
+  let rectReads = 0;
+  const origGetRect = titlebar.getBoundingClientRect?.bind(titlebar);
+  titlebar.getBoundingClientRect = () => {
+    rectReads += 1;
+    return origGetRect ? origGetRect() : { left: 0, top: 0, right: 1200, bottom: 38, width: 1200, height: 38 };
+  };
+
+  let fetchCalls = 0;
+  const mockWin = {
+    document,
+    location: new URL('https://127.0.0.1:39913/c/dddddddd-dddd-4ddd-8ddd-dddddddddddd'),
+    innerWidth: 1280,
+    innerHeight: 800,
+    navigator: { platform: 'Win32' },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    getComputedStyle: () => ({
+      display: 'flex',
+      visibility: 'visible',
+      opacity: '1',
+      getPropertyValue: () => '',
+    }),
+    requestAnimationFrame: (cb) => setTimeout(() => cb(Date.now()), 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+    addEventListener() {},
+    removeEventListener() {},
+    fetch: async () => {
+      fetchCalls += 1;
+      throw new TypeError('Should never call HTTP fetch on HTTPS Remote SSH');
+    },
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    ResizeObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    ShadowRoot: function ShadowRoot() {},
+    HTMLElement: document.body.constructor,
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    CSS: { supports: () => true },
+    URL,
+    URLSearchParams,
+    setTimeout: (fn, ms) => {
+      const id = setTimeout(fn, ms);
+      id.unref?.();
+      return id;
+    },
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval() {},
+    queueMicrotask,
+    performance: { now: () => Date.now() },
+    [WINDOW_BRIDGE_KEY]: {
+      port: 12742,
+      token: 'a'.repeat(64),
+      bundleVersion: 'v-shell-cdp',
+      mountMode: 'dual',
+      transportMode: 'cdp',
+      [WINDOW_BRIDGE_ENDPOINT_KEY]: 'remote:ssh-gpu4-1234',
+      isRemoteEndpoint: true,
+      endpointLabel: 'gpu4',
+      stylesCss: '',
+    },
+  };
+  mockWin.window = mockWin;
+  mockWin.globalThis = mockWin;
+  mockWin.self = mockWin;
+  document.defaultView = mockWin;
+
+  const ctx = vm.createContext(mockWin);
+  vm.runInContext(appJs, ctx);
+  const ov = mockWin[WINDOW_OVERLAY_KEY];
+  assert.ok(ov, 'WindowOverlayShell mounted in HTTPS Remote SSH VM');
+  try {
+    // Heartbeat ensureAlive() when already synced skips ensureCapsuleDocked() / updateResponsiveLayout()
+    // (only resolveRuntimeDockTarget checks titlebar visibility once per call, avoiding extra layout reflows)
+    const beforeReads = rectReads;
+    assert.equal(ov.ensureAlive(), true);
+    assert.equal(ov.ensureAlive(), true);
+    assert.ok(
+      rectReads - beforeReads <= 2,
+      `Synced ensureAlive() should skip full updateResponsiveLayout reflows (got ${rectReads - beforeReads} reads for 2 calls)`
+    );
+
+    // updateBridge with new port/token on HTTPS Remote SSH must keep transportMode='cdp' and make 0 HTTP calls
+    ov.updateBridge({
+      port: 14840,
+      token: 'b'.repeat(64),
+      [WINDOW_BRIDGE_ENDPOINT_KEY]: 'remote:ssh-gpu4-1234',
+      isRemoteEndpoint: true,
+      endpointLabel: 'gpu4',
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(mockWin[WINDOW_BRIDGE_KEY].transportMode, 'cdp', 'HTTPS Remote SSH updateBridge preserves cdp mode');
+    assert.equal(fetchCalls, 0, 'No blocked HTTP requests fired after updateBridge');
+  } finally {
+    ov.dispose();
+  }
+
+  // 2. Verify adaptive CDP polling slows down when CDP targets are hidden vs fast burst when active
+  clearRemoteEndpointRegistry();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ssh-adapt-poll-'));
+  const portFile = path.join(tmpDir, 'DevToolsActivePort');
+  let targetVisible = false;
+  let probeCount = 0;
+
+  class MockHiddenCdpWs {
+    constructor(url) {
+      this.url = url;
+      this.listeners = new Map();
+      queueMicrotask(() => this._emit('open', {}));
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      const expr = String(msg.params?.expression || '');
+      let value = null;
+      if (expr.includes('appConfig')) {
+        value = {
+          origin: 'https://127.0.0.1:39913',
+          title: 'gpu4',
+          csrfToken: '',
+          observedCsrfToken: '',
+          hostTheme: null,
+          appConfig: { isRemoteControl: true, sshHost: 'gpu4' },
+        };
+      } else {
+        probeCount += 1;
+        value = {
+          alive: true,
+          dockKind: 'flow',
+          clientMountMode: 'dual',
+          visible: targetVisible,
+          bundleVersion: 'v-adapt-1',
+          bridgePort: 12742,
+          hasToken: true,
+          transportMode: 'cdp',
+          isVsCodeHost: false,
+          forceTopbarMode: false,
+          endpointId: 'remote:ssh-gpu4-deadbeef',
+          endpointLabel: 'gpu4',
+          hostRouteCascadeId: '',
+          routeCascadeId: '',
+          rpcBatch: [],
+        };
+      }
+      queueMicrotask(() =>
+        this._emit('message', {
+          data: JSON.stringify({ id: msg.id, result: { result: { value } } }),
+        })
+      );
+    }
+    close() {}
+    _emit(type, ev) {
+      for (const fn of this.listeners.get(type) || []) fn(ev);
+    }
+  }
+
+  const cdpHttpServer = http.createServer((req, res) => {
+    if (req.url === '/json/version') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ webSocketDebuggerUrl: 'ws://127.0.0.1/devtools/browser/mock' }));
+      return;
+    }
+    if (req.url === '/json/list') {
+      const cdpPort = cdpHttpServer.address().port;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify([
+          {
+            id: 'win-ssh-hidden',
+            type: 'page',
+            url: 'https://127.0.0.1:39913/c/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+            webSocketDebuggerUrl: `ws://127.0.0.1:${cdpPort}/devtools/page/win-ssh-hidden`,
+          },
+        ])
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => cdpHttpServer.listen(0, '127.0.0.1', resolve));
+  fs.writeFileSync(portFile, `${cdpHttpServer.address().port}\n/devtools/browser/mock`, 'utf8');
+
+  const ctrl = createWindowBridgeController({
+    handleApiRequest: async () => ({ status: 200, contentType: 'application/json', body: '{}' }),
+    readAssetFn: async () => '',
+    getSettingsFn: () => ({ enableWindowOverlay: true, windowMountMode: 'dual' }),
+    getBundleVersionFn: () => 'v-adapt-1',
+    pollIntervalMs: 350,
+    fastPollIntervalMs: 40,
+    env: { ANTIGRAVITY_DEVTOOLS_PORT_FILE: portFile },
+    WebSocketImpl: MockHiddenCdpWs,
+    getLocalHubPortsFn: () => ({
+      allPorts: new Set([61000]),
+      httpPorts: new Set([61000]),
+      httpsPorts: new Set(),
+      csrfTokens: new Set(),
+    }),
+  });
+  try {
+    ctrl.start();
+    // Wait ~420ms: initialTimer (120ms) runs 1 sync; since targetVisible=false, next poll waits 350ms (NOT 40ms!)
+    await new Promise((r) => setTimeout(r, 360));
+    assert.ok(probeCount <= 2, `Hidden CDP target must poll at pollIntervalMs (350ms), not 40ms; got ${probeCount} probes`);
+  } finally {
+    await ctrl.stop();
+    clearRemoteEndpointRegistry();
+    cdpHttpServer.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 
